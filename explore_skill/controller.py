@@ -399,6 +399,8 @@ class ExploreController:
         return handle
 
     def cancel(self, task_id: Optional[str]) -> Tuple[bool, str]:
+        run_to_cancel: Optional[str] = None
+        message = ""
         with self._lock:
             t = self._task
             if t is None:
@@ -409,7 +411,15 @@ class ExploreController:
                 return True, f"task already in terminal state {t.state} (no-op)"
             t.cancel_requested = True
             t.detail = "cancel requested"
-        return True, f"cancel requested for {t.task_id}"
+            run_to_cancel = t.active_nav_run_id or None
+            message = f"cancel requested for {t.task_id}"
+        # Best-effort: tell nav to drop the goal it is actually driving so
+        # the robot stops now rather than at the task thread's next poll.
+        # Only the tracked run_id — never the empty-ID latest-run fallback.
+        # _mcp_call_sync never raises; it logs its own failures.
+        if run_to_cancel:
+            self._mcp_call_sync("cancel", {"run_id": run_to_cancel})
+        return True, message
 
     def status(self, task_id: Optional[str]) -> Optional[dict]:
         with self._lock:

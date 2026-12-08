@@ -1108,6 +1108,20 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertIsNone(handle.active_nav_run_id)
         self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
+    def test_cancel_cancels_the_tracked_nav_run_immediately(self) -> None:
+        calls = []
+        self.controller._mcp_call_sync = (
+            lambda tool, args: calls.append((tool, args)) or {})
+        handle = self._handle()
+        handle.active_nav_run_id = "run-live"
+        self.controller._task = handle
+        ok, message = self.controller.cancel(None)
+
+        self.assertTrue(ok)
+        self.assertEqual(message, "cancel requested for test")
+        self.assertTrue(handle.cancel_requested)
+        self.assertIn(("cancel", {"run_id": "run-live"}), calls)
+
 
 if __name__ == "__main__":
     unittest.main()
