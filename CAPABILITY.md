@@ -20,7 +20,7 @@ Start an exploration task. Returns immediately with a `run_id`; poll
 |------------------|--------|---------|--------------------------------------------|
 | `area_hint`      | string | `""`    | free-form ("this room", "ground floor")    |
 | `timeout_s`      | float  | 600     | hard ceiling, 0 = no timeout               |
-| `max_speed_m_s`  | float  | 0.25    | safety cap on forward speed during explore |
+| `max_speed_m_s`  | float  | 0.25    | maximum planar navigation speed during exploration |
 
 Returns `{accepted, run_id, message}`. `accepted=false` if a task is
 already running.
@@ -49,6 +49,20 @@ Abort the active exploration. Idempotent.
 3. To stop it, call `cancel` with that SAME `run_id`.
 
 Passing an empty `run_id` uses the most recent exploration task.
+
+Before submitting its first navigation goal, Explore reads the configured
+Nav2 maximum speed and current session limit, then applies the requested cap
+to the session before each goal is submitted. The percentage is derived from
+`max_speed_m_s` and `max_linear_speed_mps`. If the requested cap is below
+Nav2's supported minimum, the prior state cannot be read safely, or the cap is
+rejected, Explore reports an error without sending the affected goal. Nav2
+confirms each run is terminal before Explore restores the exact prior session
+percentage, including after success, failure, cancellation, timeout or error.
+
+On cancellation, timeout or a newly blocked goal, Explore waits for Nav2 to
+confirm the run is terminal before restoring speed. If cancellation is
+rejected or the run remains active after the bounded wait, Explore reports an
+error and keeps the speed cap applied.
 
 ## Behaviour
 
@@ -100,6 +114,20 @@ Optional, used when atlas has them and skipped otherwise:
 | robonix/system/scene/list_objects     | furniture as keep-out circles              |
 | robonix/system/soma/footprint         | the robot's radius                          |
 
+The navigation provider must also expose these MCP contracts for Explore to
+start driving. They are checked when a task starts, so a provider without
+speed-limit control produces a task error before any goal is sent.
+Accepted navigation responses must include a stable, non-empty `run_id`.
+Without one, Explore reports an error and retains its speed cap. It does not
+use the empty-ID “latest run” fallback, which could refer to another caller's
+run. The controller rejects subsequent Explore tasks because it
+cannot prove that the unaddressed run has ended.
+
+| contract                                      | use                                              |
+|-----------------------------------------------|--------------------------------------------------|
+| robonix/service/navigation/get_speed_limit    | read configured maximum and prior session limit |
+| robonix/service/navigation/set_speed_limit    | apply and restore the exploration session limit |
+
 ## Portability
 
 The skill code is identical between webots and the real robot. What
@@ -109,4 +137,5 @@ differs is which packages back the consumed contracts:
 - jetson AGX + Mid360: mapping=DLIO (3D livox + IMU), nav=nav2-wrapper, chassis=ranger_chassis
 
 Both back the same `service/map/occupancy_grid` + `service/navigation/*`
-contracts; explore neither knows nor cares which is running.
+contracts. Explore also requires the navigation speed-limit controls before
+it sends a goal.
