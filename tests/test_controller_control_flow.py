@@ -77,6 +77,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.controller._run_task(handle)
         self.assertEqual(handle.state, "error")
         self.assertIn("ZeroDivisionError", handle.detail)
+        self.assertIsNone(handle.nav_speed_previous_percentage)
         self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
     def test_where_it_has_been_follows_the_map_when_its_origin_moves(self) -> None:
@@ -133,8 +134,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(detail, "leg timeout")
         self.assertIn(("cancel", {"run_id": "run-42"}), calls)
-        # The cap is applied for the leg; restoring it is a separate step.
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
     def test_navigation_cancel_request_cancels_the_accepted_run(self) -> None:
         calls = []
@@ -160,9 +160,9 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(detail, "canceled during nav")
         self.assertIn(("cancel", {"run_id": "run-7"}), calls)
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
-    def test_explicit_navigation_rejection_keeps_the_applied_cap(self) -> None:
+    def test_explicit_navigation_rejection_restores_the_prior_speed_limit(self) -> None:
         calls = []
 
         def rpc(tool, args):
@@ -182,7 +182,7 @@ class ExploreControlFlowTest(unittest.TestCase):
 
         self.assertFalse(ok)
         self.assertIn("goal rejected", detail)
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
         self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
 
     def _run_with_nav(self, nav, map_msg=None, pose=(5.0, 5.0, 0.0),
@@ -357,6 +357,110 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertEqual(asyncio.run(handler()),
                          {"tool": "cancel", "args": {"run_id": ""}})
 
+    def test_speed_cap_is_set_before_navigate_and_restored_after_success(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "navigate":
+                calls[-1] = (
+                    tool,
+                    self.speed_state["effective_percentage"],
+                    self.speed_state["effective_linear_speed_mps"],
+                )
+                return {"accepted": True, "run_id": "run-speed"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            return self._speed_rpc(tool, args)
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        ok, _ = self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+        )
+
+        self.assertTrue(ok)
+        tool_names = [call[0] for call in calls]
+        navigate_index = tool_names.index("navigate")
+        preceding_speed_set = calls[navigate_index - 1]
+        self.assertEqual(preceding_speed_set[0], "set_speed_limit")
+        self.assertEqual(preceding_speed_set[1]["percentage"], 25.0)
+        self.assertTrue(preceding_speed_set[1]["persist"])
+        self.assertEqual(calls[navigate_index][1], 25.0)
+        self.assertLessEqual(calls[navigate_index][2], handle.max_speed_m_s)
+        restore = calls[-1]
+        self.assertEqual(restore[0], "set_speed_limit")
+        self.assertEqual(restore[1]["percentage"], 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
+    def test_speed_session_is_restored_for_every_navigation_terminal_state(self) -> None:
+        for state in ("SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"):
+            with self.subTest(state=state):
+                self.speed_state["effective_percentage"] = 75.0
+                calls = []
+
+                def rpc(tool, args):
+                    calls.append((tool, args))
+                    if tool == "navigate":
+                        return {"accepted": True, "run_id": "run-speed"}
+                    if tool == "status":
+                        return {"known": True, "state": state}
+                    return self._speed_rpc(tool, args)
+
+                self.controller._mcp_call_sync = rpc
+                handle = self._handle()
+                self.controller._prepare_nav_speed_limit(handle)
+                ok, _ = self.controller._nav_navigate_blocking(
+                    1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+                )
+
+                self.assertEqual(ok, state == "SUCCEEDED")
+                self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+                self.assertEqual(calls[-1][0], "set_speed_limit")
+                self.assertEqual(calls[-1][1]["percentage"], 75.0)
+                self.assertTrue(calls[-1][1]["persist"])
+                self.assertEqual(calls[-1][1]["run_id"], "")
+
+    def test_nav_speed_float_rounding_with_realistic_ratio_is_accepted(self) -> None:
+        self.speed_state["max_linear_speed_mps"] = 0.26
+        self.speed_state["effective_linear_speed_mps"] = 0.208
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "navigate":
+                calls[-1] = (tool, self.speed_state["effective_linear_speed_mps"])
+                return {"accepted": True, "run_id": "run-float"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            if tool == "set_speed_limit" and args["percentage"] < 75.0:
+                self.speed_state["effective_percentage"] = 57.692308
+                self.speed_state["effective_linear_speed_mps"] = 0.1500000008
+                return {
+                    "accepted": True,
+                    "effective_percentage": 57.692308,
+                    "effective_linear_speed_mps": 0.1500000008,
+                    "scope": "session",
+                }
+            return self._speed_rpc(tool, args)
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        handle.max_speed_m_s = 0.15
+        self.controller._prepare_nav_speed_limit(handle)
+        ok, _ = self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+        )
+
+        self.assertTrue(ok)
+        navigate_index = next(i for i, call in enumerate(calls)
+                              if call[0] == "navigate")
+        self.assertAlmostEqual(calls[navigate_index - 1][1]["percentage"],
+                               100.0 * 0.15 / 0.26, places=5)
+        self.assertLessEqual(calls[navigate_index][1], 0.15 + 1.5e-9)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
     def test_unreadable_prior_scope_fails_before_any_speed_change(self) -> None:
         self.speed_state["scope"] = "goal"
         handle = self._handle()
@@ -395,6 +499,32 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertFalse(any(event[0] == "set_speed_limit"
                              for event in self.speed_events))
 
+    def test_speed_set_failure_restores_state_and_never_navigates(self) -> None:
+        calls = []
+        rejected_once = False
+
+        def rpc(tool, args):
+            nonlocal rejected_once
+            calls.append((tool, args))
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "unexpected"}
+            if tool == "set_speed_limit" and args["percentage"] == 25.0 \
+                    and not rejected_once:
+                rejected_once = True
+                return {"accepted": False, "detail": "test rejection"}
+            return self._speed_rpc(tool, args)
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        with self.assertRaisesRegex(RuntimeError, "rejected"):
+            self.controller._nav_navigate_blocking(
+                1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+            )
+
+        self.assertFalse(any(tool == "navigate" for tool, _ in calls))
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
     def test_session_limit_that_would_exceed_cap_is_rejected_before_navigate(self) -> None:
         calls = []
 
@@ -421,6 +551,71 @@ class ExploreControlFlowTest(unittest.TestCase):
             )
 
         self.assertFalse(any(tool == "navigate" for tool, _ in calls))
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
+    def test_failed_speed_restore_blocks_starting_another_exploration(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "get_speed_limit":
+                return self._speed_rpc(tool, args)
+            if tool == "set_speed_limit":
+                if args["percentage"] < 75.0:
+                    return self._speed_rpc(tool, args)
+                return {"accepted": False, "detail": "restore unavailable"}
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-restore-failure"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("did not confirm restoration", handle.detail)
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        restore_calls = [call for call in calls
+                         if call[0] == "set_speed_limit"
+                         and call[1]["percentage"] == 75.0]
+        self.assertEqual(len(restore_calls), 4)
+        with self.assertRaisesRegex(RuntimeError, "restore the prior Nav2 session"):
+            self.controller.start(
+                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
+
+    def test_restore_failure_reports_each_cause_once(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "get_speed_limit":
+                return self._speed_rpc(tool, args)
+            if tool == "set_speed_limit":
+                if args["percentage"] < 75.0:
+                    return self._speed_rpc(tool, args)
+                return {"accepted": False, "detail": "restore unavailable"}
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-message"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertEqual(handle.detail.count("did not confirm restoration"), 1)
+        self.assertEqual(handle.detail.count("restore unavailable"), 1)
 
 
 if __name__ == "__main__":
