@@ -440,6 +440,96 @@ class ExploreControlFlowTest(unittest.TestCase):
                 self.assertTrue(calls[-1][1]["persist"])
                 self.assertEqual(calls[-1][1]["run_id"], "")
 
+    def test_speed_session_is_restored_when_navigation_processing_raises(self) -> None:
+        calls = []
+        status_count = 0
+
+        def rpc(tool, args):
+            nonlocal status_count
+            calls.append((tool, args))
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-error"}
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "status":
+                status_count += 1
+                state = "CANCELED" if status_count == 2 else "RUNNING"
+                return {"known": True, "state": state}
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
+
+        def fail_costmap(x, y):
+            raise ValueError("costmap processing failed")
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._goal_blocked = fail_costmap
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        with self.assertRaisesRegex(ValueError, "costmap processing failed"):
+            self.controller._nav_navigate_blocking(
+                1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+            )
+
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+        self.assertIn(("cancel", {"run_id": "run-error"}), calls)
+        self.assertEqual(calls[-1][0], "set_speed_limit")
+        self.assertEqual(calls[-1][1]["percentage"], 75.0)
+
+    def test_task_exception_cancels_accepted_run_before_restoring_speed(self) -> None:
+        calls = []
+        cancel_requested = False
+
+        def rpc(tool, args):
+            nonlocal cancel_requested
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-unexpected-error"}
+            if tool == "status":
+                state = "CANCELED" if cancel_requested else "RUNNING"
+                calls[-1] = (tool, args, state)
+                return {"known": True, "state": state}
+            if tool == "cancel":
+                cancel_requested = True
+                return {"accepted": True}
+            return {}
+
+        real_sleep = time.sleep
+        sleep_calls = 0
+
+        def fail_first_sleep(seconds):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls == 1:
+                raise RuntimeError("unexpected navigation-loop failure")
+            real_sleep(min(seconds, 0.001))
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        with patch("explore_skill.controller.time.sleep", fail_first_sleep):
+            self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("unexpected navigation-loop failure", handle.detail)
+        self.assertIsNone(handle.active_nav_run_id)
+        self.assertIsNone(handle.nav_speed_previous_percentage)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+        cancel_index = next(i for i, call in enumerate(calls)
+                            if call[0] == "cancel")
+        terminal_index = next(i for i, call in enumerate(calls)
+                              if call[0] == "status" and len(call) == 3
+                              and call[2] == "CANCELED")
+        restore_index = next(i for i, call in enumerate(calls)
+                             if i > terminal_index
+                             and call[0] == "set_speed_limit"
+                             and call[1]["percentage"] == 75.0)
+        self.assertLess(cancel_index, terminal_index)
+        self.assertLess(terminal_index, restore_index)
+
     def test_nav_speed_float_rounding_with_realistic_ratio_is_accepted(self) -> None:
         self.speed_state["max_linear_speed_mps"] = 0.26
         self.speed_state["effective_linear_speed_mps"] = 0.208
@@ -479,6 +569,282 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertLessEqual(calls[navigate_index][1], 0.15 + 1.5e-9)
         self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
+    def _run_task_with_pending_cancel(self, cancel_accepted):
+        calls = []
+        self.controller.NAV_CANCEL_WAIT_S = 0.003
+        self.controller.NAV_POLL_PERIOD_S = 0.001
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-pending"}
+            if tool == "status":
+                return {"known": True, "state": "RUNNING"}
+            if tool == "cancel":
+                return {"accepted": cancel_accepted,
+                        "detail": "test cancellation response"}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=0.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._run_task(handle)
+        return handle, calls
+
+    def test_unaccepted_cancel_fails_task_and_retains_speed_cap(self) -> None:
+        handle, calls = self._run_task_with_pending_cancel(cancel_accepted=False)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("did not accept cancellation", handle.detail)
+        self.assertEqual(handle.active_nav_run_id, "run-pending")
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool == "set_speed_limit" and args["percentage"] == 75.0
+                             for tool, args in calls))
+
+    def test_cancel_timeout_fails_task_and_retains_speed_cap(self) -> None:
+        handle, calls = self._run_task_with_pending_cancel(cancel_accepted=True)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("remained active or unconfirmed", handle.detail)
+        self.assertEqual(handle.active_nav_run_id, "run-pending")
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool == "set_speed_limit" and args["percentage"] == 75.0
+                             for tool, args in calls))
+
+    def test_accepted_goal_without_run_id_fails_without_latest_fallback(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "navigate":
+                return {"accepted": True, "run_id": ""}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("without a non-empty run_id", handle.detail)
+        self.assertEqual(handle.active_nav_run_id, "")
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
+        with self.assertRaisesRegex(RuntimeError, "previous Nav2 goal may still be active"):
+            self.controller.start(
+                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
+
+    def test_unknown_navigate_result_fails_closed_and_retains_speed_cap(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "navigate":
+                return {}  # transport/decode failures also arrive as an empty result
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("did not confirm acceptance", handle.detail)
+        self.assertEqual(handle.active_nav_run_id, "")
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
+        with self.assertRaisesRegex(RuntimeError, "previous Nav2 goal may still be active"):
+            self.controller.start(
+                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
+
+    def test_invalid_acceptance_with_run_id_cancels_that_exact_run(self) -> None:
+        calls = []
+        cancel_requested = False
+
+        def rpc(tool, args):
+            nonlocal cancel_requested
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "navigate":
+                return {"accepted": "true", "run_id": "run-unconfirmed"}
+            if tool == "status":
+                state = "CANCELED" if cancel_requested else "RUNNING"
+                calls[-1] = (tool, args, state)
+                return {"known": True, "state": state}
+            if tool == "cancel":
+                cancel_requested = True
+                return {"accepted": True}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("did not confirm acceptance", handle.detail)
+        self.assertIsNone(handle.active_nav_run_id)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+        cancel_index = next(i for i, call in enumerate(calls)
+                            if call[0] == "cancel")
+        self.assertEqual(calls[cancel_index][1], {"run_id": "run-unconfirmed"})
+        self.assertFalse(any(call[0] in ("status", "cancel")
+                             and call[1].get("run_id") == ""
+                             for call in calls))
+
+    def test_failed_speed_restore_blocks_starting_another_exploration(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "get_speed_limit":
+                return self._speed_rpc(tool, args)
+            if tool == "set_speed_limit":
+                if args["percentage"] < 75.0:
+                    return self._speed_rpc(tool, args)
+                return {"accepted": False, "detail": "restore unavailable"}
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-restore-failure"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("did not confirm restoration", handle.detail)
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        restore_calls = [call for call in calls
+                         if call[0] == "set_speed_limit"
+                         and call[1]["percentage"] == 75.0]
+        self.assertEqual(len(restore_calls), 4)
+        with self.assertRaisesRegex(RuntimeError, "restore the prior Nav2 session"):
+            self.controller.start(
+                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
+
+    def test_cancel_cancels_the_tracked_nav_run_immediately(self) -> None:
+        calls = []
+        self.controller._mcp_call_sync = (
+            lambda tool, args: calls.append((tool, args)) or {})
+        handle = self._handle()
+        handle.active_nav_run_id = "run-live"
+        self.controller._task = handle
+        ok, message = self.controller.cancel(None)
+
+        self.assertTrue(ok)
+        self.assertEqual(message, "cancel requested for test")
+        self.assertTrue(handle.cancel_requested)
+        self.assertIn(("cancel", {"run_id": "run-live"}), calls)
+
+    def test_cancel_of_a_finished_task_still_cancels_the_leftover_run(self) -> None:
+        calls = []
+        status_count = 0
+
+        def rpc(tool, args):
+            nonlocal status_count
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "status":
+                status_count += 1
+                return ({"state": "RUNNING"} if status_count == 1
+                        else {"state": "CANCELED"})
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
+
+        handle = self._handle()
+        handle.state = "error"
+        handle.active_nav_run_id = "run-leftover"
+        handle.nav_speed_previous_percentage = 75.0
+        self.speed_state["effective_percentage"] = 25.0
+        self.controller._mcp_call_sync = rpc
+        self.controller._task = handle
+        ok, message = self.controller.cancel(None)
+
+        self.assertTrue(ok)
+        self.assertIn("run-leftover", message)
+        self.assertIn("Nav2 terminal: CANCELED", message)
+        self.assertIn("session speed limit restored", message)
+        self.assertIsNone(handle.active_nav_run_id)
+        self.assertIsNone(handle.nav_speed_previous_percentage)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
+    def test_cancel_leftover_recovery_failure_is_reported(self) -> None:
+        calls = []
+        self.controller.NAV_CANCEL_WAIT_S = 0.003
+        self.controller.NAV_POLL_PERIOD_S = 0.001
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "status":
+                return {"state": "RUNNING"}
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
+
+        handle = self._handle()
+        handle.state = "error"
+        handle.active_nav_run_id = "run-stuck"
+        handle.nav_speed_previous_percentage = 75.0
+        self.speed_state["effective_percentage"] = 25.0
+        self.controller._mcp_call_sync = rpc
+        self.controller._task = handle
+        ok, message = self.controller.cancel(None)
+
+        self.assertFalse(ok)
+        self.assertIn("run-stuck", message)
+        self.assertIn("remained active or unconfirmed", message)
+        self.assertEqual(handle.active_nav_run_id, "run-stuck")
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool == "set_speed_limit"
+                             and args.get("percentage") == 75.0
+                             for tool, args in calls))
+
+    def test_cancel_of_a_finished_task_without_a_run_is_a_noop(self) -> None:
+        calls = []
+        self.controller._mcp_call_sync = (
+            lambda tool, args: calls.append((tool, args)) or {})
+        handle = self._handle()
+        handle.state = "done"
+        self.controller._task = handle
+        ok, message = self.controller.cancel(None)
+
+        self.assertTrue(ok)
+        self.assertIn("no-op", message)
+        self.assertEqual(calls, [])
+
     def test_status_without_known_field_still_confirms_the_run(self) -> None:
         """`known` is explore's own status field; navigation providers
         need not send it, and a stateful answer must still count."""
@@ -512,7 +878,7 @@ class ExploreControlFlowTest(unittest.TestCase):
                 calls[-1] = (tool, self.speed_state["effective_linear_speed_mps"])
                 return {"accepted": True, "run_id": "run-quantized"}
             if tool == "status":
-                return {"known": True, "state": "SUCCEEDED"}
+                return {"state": "SUCCEEDED"}
             if tool == "set_speed_limit" and args["percentage"] == 25.0:
                 # Of Nav2's 0.4 m/s maximum: one percentage point rounds
                 # the requested 25% up to 26% = 0.104 m/s.
@@ -571,6 +937,98 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertIsNone(handle.active_nav_run_id)
         self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
+    def test_restore_failure_reports_each_cause_once(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "get_speed_limit":
+                return self._speed_rpc(tool, args)
+            if tool == "set_speed_limit":
+                if args["percentage"] < 75.0:
+                    return self._speed_rpc(tool, args)
+                return {"accepted": False, "detail": "restore unavailable"}
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-message"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertEqual(handle.detail.count("did not confirm restoration"), 1)
+        self.assertEqual(handle.detail.count("restore unavailable"), 1)
+
+    def test_pruned_run_ends_the_poll_immediately(self) -> None:
+        """A provider that forgets a run the moment it ends cannot be
+        polled to success — but the leg must not burn its whole timeout
+        pretending the run might still be going."""
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-pruned-ok"}
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "status":
+                return {"known": False}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller.NAV_POLL_PERIOD_S = 0.001
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        started = time.time()
+        ok, detail = self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=5.0, cancel_evt=handle,
+        )
+
+        self.assertFalse(ok)   # success cannot be proven, so the leg fails
+        self.assertIn("nav terminal: UNTRACKED", detail)
+        self.assertLess(time.time() - started, 2.0)
+        self.assertIsNone(handle.active_nav_run_id)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
+    def test_accepted_cancel_of_a_pruned_run_does_not_burn_the_wait(self) -> None:
+        calls = []
+        status_count = 0
+
+        def rpc(tool, args):
+            nonlocal status_count
+            calls.append((tool, args))
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-pruned-cancel"}
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "status":
+                status_count += 1
+                return ({"state": "RUNNING"} if status_count == 1
+                        else {"known": False})
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        started = time.time()
+        ok, detail = self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=0.0, cancel_evt=handle,
+        )
+
+        self.assertFalse(ok)
+        self.assertIn("UNTRACKED", detail)
+        self.assertLess(time.time() - started, 2.0)   # NAV_CANCEL_WAIT_S is 10
+        self.assertIsNone(handle.active_nav_run_id)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
     def test_restore_tolerates_one_quantization_point(self) -> None:
         """A prior session limit that sits off the provider's percentage
         grid restores to the neighbouring grid point, not to failure."""
@@ -583,7 +1041,7 @@ class ExploreControlFlowTest(unittest.TestCase):
             if tool == "navigate":
                 return {"accepted": True, "run_id": "run-restore-q"}
             if tool == "status":
-                return {"known": True, "state": "SUCCEEDED"}
+                return {"state": "SUCCEEDED"}
             if tool == "set_speed_limit" and args["percentage"] == 25.0:
                 self.speed_state["effective_percentage"] = 26.0
                 self.speed_state["effective_linear_speed_mps"] = 0.104
@@ -628,7 +1086,7 @@ class ExploreControlFlowTest(unittest.TestCase):
                 calls[-1] = (tool, self.speed_state["effective_linear_speed_mps"])
                 return {"accepted": True, "run_id": "run-quantized-log"}
             if tool == "status":
-                return {"known": True, "state": "SUCCEEDED"}
+                return {"state": "SUCCEEDED"}
             if tool == "set_speed_limit" and args["percentage"] == 25.0:
                 self.speed_state["effective_percentage"] = 26.0
                 self.speed_state["effective_linear_speed_mps"] = 0.104
@@ -744,464 +1202,6 @@ class ExploreControlFlowTest(unittest.TestCase):
 
         self.assertFalse(any(tool == "navigate" for tool, _ in calls))
         self.assertEqual(self.speed_state["effective_percentage"], 75.0)
-
-    def test_failed_speed_restore_blocks_starting_another_exploration(self) -> None:
-        calls = []
-
-        def rpc(tool, args):
-            calls.append((tool, args))
-            if tool == "get_speed_limit":
-                return self._speed_rpc(tool, args)
-            if tool == "set_speed_limit":
-                if args["percentage"] < 75.0:
-                    return self._speed_rpc(tool, args)
-                return {"accepted": False, "detail": "restore unavailable"}
-            if tool == "navigate":
-                return {"accepted": True, "run_id": "run-restore-failure"}
-            if tool == "status":
-                return {"known": True, "state": "SUCCEEDED"}
-            return {}
-
-        self.controller._mcp_call_sync = rpc
-        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
-        handle = self._handle()
-        self.controller._task = handle
-        self.controller._run_task(handle)
-
-        self.assertEqual(handle.state, "error")
-        self.assertIn("did not confirm restoration", handle.detail)
-        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
-        restore_calls = [call for call in calls
-                         if call[0] == "set_speed_limit"
-                         and call[1]["percentage"] == 75.0]
-        self.assertEqual(len(restore_calls), 4)
-        with self.assertRaisesRegex(RuntimeError, "restore the prior Nav2 session"):
-            self.controller.start(
-                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
-
-    def test_speed_session_is_restored_when_navigation_processing_raises(self) -> None:
-        calls = []
-        status_count = 0
-
-        def rpc(tool, args):
-            nonlocal status_count
-            calls.append((tool, args))
-            if tool == "navigate":
-                return {"accepted": True, "run_id": "run-error"}
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "status":
-                status_count += 1
-                state = "CANCELED" if status_count == 2 else "RUNNING"
-                return {"known": True, "state": state}
-            if tool == "cancel":
-                return {"accepted": True}
-            return {}
-
-        def fail_costmap(x, y):
-            raise ValueError("costmap processing failed")
-
-        self.controller._mcp_call_sync = rpc
-        self.controller._goal_blocked = fail_costmap
-        handle = self._handle()
-        self.controller._prepare_nav_speed_limit(handle)
-        with self.assertRaisesRegex(ValueError, "costmap processing failed"):
-            self.controller._nav_navigate_blocking(
-                1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
-            )
-
-        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
-        self.assertIn(("cancel", {"run_id": "run-error"}), calls)
-        self.assertEqual(calls[-1][0], "set_speed_limit")
-        self.assertEqual(calls[-1][1]["percentage"], 75.0)
-
-    def test_task_exception_cancels_accepted_run_before_restoring_speed(self) -> None:
-        calls = []
-        cancel_requested = False
-
-        def rpc(tool, args):
-            nonlocal cancel_requested
-            calls.append((tool, args))
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "navigate":
-                return {"accepted": True, "run_id": "run-unexpected-error"}
-            if tool == "status":
-                state = "CANCELED" if cancel_requested else "RUNNING"
-                calls[-1] = (tool, args, state)
-                return {"known": True, "state": state}
-            if tool == "cancel":
-                cancel_requested = True
-                return {"accepted": True}
-            return {}
-
-        real_sleep = time.sleep
-        sleep_calls = 0
-
-        def fail_first_sleep(seconds):
-            nonlocal sleep_calls
-            sleep_calls += 1
-            if sleep_calls == 1:
-                raise RuntimeError("unexpected navigation-loop failure")
-            real_sleep(min(seconds, 0.001))
-
-        self.controller._mcp_call_sync = rpc
-        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
-        handle = self._handle()
-        with patch("explore_skill.controller.time.sleep", fail_first_sleep):
-            self.controller._run_task(handle)
-
-        self.assertEqual(handle.state, "error")
-        self.assertIn("unexpected navigation-loop failure", handle.detail)
-        self.assertIsNone(handle.active_nav_run_id)
-        self.assertIsNone(handle.nav_speed_previous_percentage)
-        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
-        cancel_index = next(i for i, call in enumerate(calls)
-                            if call[0] == "cancel")
-        terminal_index = next(i for i, call in enumerate(calls)
-                              if call[0] == "status" and len(call) == 3
-                              and call[2] == "CANCELED")
-        restore_index = next(i for i, call in enumerate(calls)
-                             if i > terminal_index
-                             and call[0] == "set_speed_limit"
-                             and call[1]["percentage"] == 75.0)
-        self.assertLess(cancel_index, terminal_index)
-        self.assertLess(terminal_index, restore_index)
-
-    def test_invalid_acceptance_with_run_id_cancels_that_exact_run(self) -> None:
-        calls = []
-        cancel_requested = False
-
-        def rpc(tool, args):
-            nonlocal cancel_requested
-            calls.append((tool, args))
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "navigate":
-                return {"accepted": "true", "run_id": "run-unconfirmed"}
-            if tool == "status":
-                state = "CANCELED" if cancel_requested else "RUNNING"
-                calls[-1] = (tool, args, state)
-                return {"known": True, "state": state}
-            if tool == "cancel":
-                cancel_requested = True
-                return {"accepted": True}
-            return {}
-
-        self.controller._mcp_call_sync = rpc
-        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
-        handle = self._handle()
-        self.controller._task = handle
-        self.controller._run_task(handle)
-
-        self.assertEqual(handle.state, "error")
-        self.assertIn("did not confirm acceptance", handle.detail)
-        self.assertIsNone(handle.active_nav_run_id)
-        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
-        cancel_index = next(i for i, call in enumerate(calls)
-                            if call[0] == "cancel")
-        self.assertEqual(calls[cancel_index][1], {"run_id": "run-unconfirmed"})
-        self.assertFalse(any(call[0] in ("status", "cancel")
-                             and call[1].get("run_id") == ""
-                             for call in calls))
-
-    def _run_task_with_pending_cancel(self, cancel_accepted):
-        calls = []
-        self.controller.NAV_CANCEL_WAIT_S = 0.003
-        self.controller.NAV_POLL_PERIOD_S = 0.001
-
-        def rpc(tool, args):
-            calls.append((tool, args))
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "navigate":
-                return {"accepted": True, "run_id": "run-pending"}
-            if tool == "status":
-                return {"known": True, "state": "RUNNING"}
-            if tool == "cancel":
-                return {"accepted": cancel_accepted,
-                        "detail": "test cancellation response"}
-            return {}
-
-        self.controller._mcp_call_sync = rpc
-        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=0.0, cancel_evt=handle)
-        handle = self._handle()
-        self.controller._run_task(handle)
-        return handle, calls
-
-    def test_unaccepted_cancel_fails_task_and_retains_speed_cap(self) -> None:
-        handle, calls = self._run_task_with_pending_cancel(cancel_accepted=False)
-
-        self.assertEqual(handle.state, "error")
-        self.assertIn("did not accept cancellation", handle.detail)
-        self.assertEqual(handle.active_nav_run_id, "run-pending")
-        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
-        self.assertFalse(any(tool == "set_speed_limit" and args["percentage"] == 75.0
-                             for tool, args in calls))
-
-    def test_cancel_timeout_fails_task_and_retains_speed_cap(self) -> None:
-        handle, calls = self._run_task_with_pending_cancel(cancel_accepted=True)
-
-        self.assertEqual(handle.state, "error")
-        self.assertIn("remained active or unconfirmed", handle.detail)
-        self.assertEqual(handle.active_nav_run_id, "run-pending")
-        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
-        self.assertFalse(any(tool == "set_speed_limit" and args["percentage"] == 75.0
-                             for tool, args in calls))
-
-    def test_accepted_goal_without_run_id_fails_without_latest_fallback(self) -> None:
-        calls = []
-
-        def rpc(tool, args):
-            calls.append((tool, args))
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "navigate":
-                return {"accepted": True, "run_id": ""}
-            if tool == "status":
-                return {"known": True, "state": "SUCCEEDED"}
-            if tool == "cancel":
-                return {"accepted": True}
-            return {}
-
-        self.controller._mcp_call_sync = rpc
-        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
-        handle = self._handle()
-        self.controller._task = handle
-        self.controller._run_task(handle)
-
-        self.assertEqual(handle.state, "error")
-        self.assertIn("without a non-empty run_id", handle.detail)
-        self.assertEqual(handle.active_nav_run_id, "")
-        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
-        self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
-        with self.assertRaisesRegex(RuntimeError, "previous Nav2 goal may still be active"):
-            self.controller.start(
-                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
-
-    def test_unknown_navigate_result_fails_closed_and_retains_speed_cap(self) -> None:
-        calls = []
-
-        def rpc(tool, args):
-            calls.append((tool, args))
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "navigate":
-                return {}  # transport/decode failures also arrive as an empty result
-            return {}
-
-        self.controller._mcp_call_sync = rpc
-        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
-        handle = self._handle()
-        self.controller._task = handle
-        self.controller._run_task(handle)
-
-        self.assertEqual(handle.state, "error")
-        self.assertIn("did not confirm acceptance", handle.detail)
-        self.assertEqual(handle.active_nav_run_id, "")
-        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
-        self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
-        with self.assertRaisesRegex(RuntimeError, "previous Nav2 goal may still be active"):
-            self.controller.start(
-                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
-
-    def test_restore_failure_reports_each_cause_once(self) -> None:
-        calls = []
-
-        def rpc(tool, args):
-            calls.append((tool, args))
-            if tool == "get_speed_limit":
-                return self._speed_rpc(tool, args)
-            if tool == "set_speed_limit":
-                if args["percentage"] < 75.0:
-                    return self._speed_rpc(tool, args)
-                return {"accepted": False, "detail": "restore unavailable"}
-            if tool == "navigate":
-                return {"accepted": True, "run_id": "run-message"}
-            if tool == "status":
-                return {"known": True, "state": "SUCCEEDED"}
-            return {}
-
-        self.controller._mcp_call_sync = rpc
-        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
-        handle = self._handle()
-        self.controller._task = handle
-        self.controller._run_task(handle)
-
-        self.assertEqual(handle.state, "error")
-        self.assertEqual(handle.detail.count("did not confirm restoration"), 1)
-        self.assertEqual(handle.detail.count("restore unavailable"), 1)
-
-    def test_pruned_run_ends_the_poll_immediately(self) -> None:
-        """A provider that forgets a run the moment it ends cannot be
-        polled to success — but the leg must not burn its whole timeout
-        pretending the run might still be going."""
-        calls = []
-
-        def rpc(tool, args):
-            calls.append((tool, args))
-            if tool == "navigate":
-                return {"accepted": True, "run_id": "run-pruned-ok"}
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "status":
-                return {"known": False}
-            return {}
-
-        self.controller._mcp_call_sync = rpc
-        self.controller.NAV_POLL_PERIOD_S = 0.001
-        handle = self._handle()
-        self.controller._prepare_nav_speed_limit(handle)
-        started = time.time()
-        ok, detail = self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=5.0, cancel_evt=handle,
-        )
-
-        self.assertFalse(ok)   # success cannot be proven, so the leg fails
-        self.assertIn("nav terminal: UNTRACKED", detail)
-        self.assertLess(time.time() - started, 2.0)
-        self.assertIsNone(handle.active_nav_run_id)
-        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
-
-    def test_accepted_cancel_of_a_pruned_run_does_not_burn_the_wait(self) -> None:
-        calls = []
-        status_count = 0
-
-        def rpc(tool, args):
-            nonlocal status_count
-            calls.append((tool, args))
-            if tool == "navigate":
-                return {"accepted": True, "run_id": "run-pruned-cancel"}
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "status":
-                status_count += 1
-                return ({"state": "RUNNING"} if status_count == 1
-                        else {"known": False})
-            if tool == "cancel":
-                return {"accepted": True}
-            return {}
-
-        self.controller._mcp_call_sync = rpc
-        handle = self._handle()
-        self.controller._prepare_nav_speed_limit(handle)
-        started = time.time()
-        ok, detail = self.controller._nav_navigate_blocking(
-            1.0, 2.0, yaw=None, timeout_s=0.0, cancel_evt=handle,
-        )
-
-        self.assertFalse(ok)
-        self.assertIn("UNTRACKED", detail)
-        self.assertLess(time.time() - started, 2.0)   # NAV_CANCEL_WAIT_S is 10
-        self.assertIsNone(handle.active_nav_run_id)
-        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
-
-    def test_cancel_cancels_the_tracked_nav_run_immediately(self) -> None:
-        calls = []
-        self.controller._mcp_call_sync = (
-            lambda tool, args: calls.append((tool, args)) or {})
-        handle = self._handle()
-        handle.active_nav_run_id = "run-live"
-        self.controller._task = handle
-        ok, message = self.controller.cancel(None)
-
-        self.assertTrue(ok)
-        self.assertEqual(message, "cancel requested for test")
-        self.assertTrue(handle.cancel_requested)
-        self.assertIn(("cancel", {"run_id": "run-live"}), calls)
-
-    def test_cancel_of_a_finished_task_still_cancels_the_leftover_run(self) -> None:
-        calls = []
-        status_count = 0
-
-        def rpc(tool, args):
-            nonlocal status_count
-            calls.append((tool, args))
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "status":
-                status_count += 1
-                return ({"state": "RUNNING"} if status_count == 1
-                        else {"state": "CANCELED"})
-            if tool == "cancel":
-                return {"accepted": True}
-            return {}
-
-        handle = self._handle()
-        handle.state = "error"
-        handle.active_nav_run_id = "run-leftover"
-        handle.nav_speed_previous_percentage = 75.0
-        self.speed_state["effective_percentage"] = 25.0
-        self.controller._mcp_call_sync = rpc
-        self.controller._task = handle
-        ok, message = self.controller.cancel(None)
-
-        self.assertTrue(ok)
-        self.assertIn("run-leftover", message)
-        self.assertIn("Nav2 terminal: CANCELED", message)
-        self.assertIn("session speed limit restored", message)
-        self.assertIsNone(handle.active_nav_run_id)
-        self.assertIsNone(handle.nav_speed_previous_percentage)
-        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
-
-    def test_cancel_of_a_finished_task_without_a_run_is_a_noop(self) -> None:
-        calls = []
-        self.controller._mcp_call_sync = (
-            lambda tool, args: calls.append((tool, args)) or {})
-        handle = self._handle()
-        handle.state = "done"
-        self.controller._task = handle
-        ok, message = self.controller.cancel(None)
-
-        self.assertTrue(ok)
-        self.assertIn("no-op", message)
-        self.assertEqual(calls, [])
-
-    def test_cancel_leftover_recovery_failure_is_reported(self) -> None:
-        calls = []
-        self.controller.NAV_CANCEL_WAIT_S = 0.003
-        self.controller.NAV_POLL_PERIOD_S = 0.001
-
-        def rpc(tool, args):
-            calls.append((tool, args))
-            if tool in ("get_speed_limit", "set_speed_limit"):
-                return self._speed_rpc(tool, args)
-            if tool == "status":
-                return {"state": "RUNNING"}
-            if tool == "cancel":
-                return {"accepted": True}
-            return {}
-
-        handle = self._handle()
-        handle.state = "error"
-        handle.active_nav_run_id = "run-stuck"
-        handle.nav_speed_previous_percentage = 75.0
-        self.speed_state["effective_percentage"] = 25.0
-        self.controller._mcp_call_sync = rpc
-        self.controller._task = handle
-        ok, message = self.controller.cancel(None)
-
-        self.assertFalse(ok)
-        self.assertIn("run-stuck", message)
-        self.assertIn("remained active or unconfirmed", message)
-        self.assertEqual(handle.active_nav_run_id, "run-stuck")
-        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
-        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
-        self.assertFalse(any(tool == "set_speed_limit"
-                             and args.get("percentage") == 75.0
-                             for tool, args in calls))
 
 
 if __name__ == "__main__":
