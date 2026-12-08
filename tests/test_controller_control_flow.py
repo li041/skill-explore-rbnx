@@ -1122,6 +1122,87 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertTrue(handle.cancel_requested)
         self.assertIn(("cancel", {"run_id": "run-live"}), calls)
 
+    def test_cancel_of_a_finished_task_still_cancels_the_leftover_run(self) -> None:
+        calls = []
+        status_count = 0
+
+        def rpc(tool, args):
+            nonlocal status_count
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "status":
+                status_count += 1
+                return ({"state": "RUNNING"} if status_count == 1
+                        else {"state": "CANCELED"})
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
+
+        handle = self._handle()
+        handle.state = "error"
+        handle.active_nav_run_id = "run-leftover"
+        handle.nav_speed_previous_percentage = 75.0
+        self.speed_state["effective_percentage"] = 25.0
+        self.controller._mcp_call_sync = rpc
+        self.controller._task = handle
+        ok, message = self.controller.cancel(None)
+
+        self.assertTrue(ok)
+        self.assertIn("run-leftover", message)
+        self.assertIn("Nav2 terminal: CANCELED", message)
+        self.assertIn("session speed limit restored", message)
+        self.assertIsNone(handle.active_nav_run_id)
+        self.assertIsNone(handle.nav_speed_previous_percentage)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
+    def test_cancel_of_a_finished_task_without_a_run_is_a_noop(self) -> None:
+        calls = []
+        self.controller._mcp_call_sync = (
+            lambda tool, args: calls.append((tool, args)) or {})
+        handle = self._handle()
+        handle.state = "done"
+        self.controller._task = handle
+        ok, message = self.controller.cancel(None)
+
+        self.assertTrue(ok)
+        self.assertIn("no-op", message)
+        self.assertEqual(calls, [])
+
+    def test_cancel_leftover_recovery_failure_is_reported(self) -> None:
+        calls = []
+        self.controller.NAV_CANCEL_WAIT_S = 0.003
+        self.controller.NAV_POLL_PERIOD_S = 0.001
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "status":
+                return {"state": "RUNNING"}
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
+
+        handle = self._handle()
+        handle.state = "error"
+        handle.active_nav_run_id = "run-stuck"
+        handle.nav_speed_previous_percentage = 75.0
+        self.speed_state["effective_percentage"] = 25.0
+        self.controller._mcp_call_sync = rpc
+        self.controller._task = handle
+        ok, message = self.controller.cancel(None)
+
+        self.assertFalse(ok)
+        self.assertIn("run-stuck", message)
+        self.assertIn("remained active or unconfirmed", message)
+        self.assertEqual(handle.active_nav_run_id, "run-stuck")
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool == "set_speed_limit"
+                             and args.get("percentage") == 75.0
+                             for tool, args in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

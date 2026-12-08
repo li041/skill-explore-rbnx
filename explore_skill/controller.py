@@ -400,6 +400,7 @@ class ExploreController:
 
     def cancel(self, task_id: Optional[str]) -> Tuple[bool, str]:
         run_to_cancel: Optional[str] = None
+        leftover = False
         message = ""
         with self._lock:
             t = self._task
@@ -408,11 +409,35 @@ class ExploreController:
             if task_id and t.task_id != task_id:
                 return False, f"task_id mismatch (active={t.task_id})"
             if t.state != "exploring":
-                return True, f"task already in terminal state {t.state} (no-op)"
-            t.cancel_requested = True
-            t.detail = "cancel requested"
-            run_to_cancel = t.active_nav_run_id or None
-            message = f"cancel requested for {t.task_id}"
+                # Idempotent for the task itself, but a task that ended
+                # without proving its run terminal can leave Nav2 driving;
+                # recover that run here — the task thread that would have
+                # is gone.
+                run_to_cancel = t.active_nav_run_id or None
+                if run_to_cancel is None:
+                    return True, (
+                        f"task already in terminal state {t.state} (no-op)")
+                leftover = True
+                message = (f"task already in terminal state {t.state}; "
+                           f"cancelling leftover nav run {run_to_cancel!r}")
+            else:
+                t.cancel_requested = True
+                t.detail = "cancel requested"
+                run_to_cancel = t.active_nav_run_id or None
+                message = f"cancel requested for {t.task_id}"
+        if leftover:
+            # See the run through to a terminal state, then give the
+            # session the speed limit this task had been holding — the
+            # cap is shared with every other consumer of the session.
+            try:
+                terminal = self._cancel_nav_run_and_wait(run_to_cancel, t)
+            except Exception as e:  # noqa: BLE001
+                return False, f"{message}; {e}"
+            message += f" (Nav2 terminal: {terminal})"
+            restore_error = self._restore_nav_speed_limit(t)
+            if restore_error:
+                return True, f"{message}; {restore_error}"
+            return True, f"{message}; session speed limit restored"
         # Best-effort: tell nav to drop the goal it is actually driving so
         # the robot stops now rather than at the task thread's next poll.
         # Only the tracked run_id — never the empty-ID latest-run fallback.
