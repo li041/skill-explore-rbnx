@@ -1138,7 +1138,11 @@ class ExploreController:
 
     def _nav_terminal_state(self, run_id: str) -> Optional[str]:
         response = self._mcp_call_sync("status", {"run_id": run_id})
-        if not isinstance(response, dict) or not response.get("known", False):
+        # An empty result means the call failed or did not decode; anything
+        # else is a status answer. `known` is not part of the navigation
+        # status contract, so a provider that omits it still gets its state
+        # read — only a stateless response counts as unknown.
+        if not isinstance(response, dict) or not response:
             return None
         state = str(response.get("state", "")).upper()
         if state in ("SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"):

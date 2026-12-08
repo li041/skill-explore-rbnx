@@ -479,6 +479,30 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertLessEqual(calls[navigate_index][1], 0.15 + 1.5e-9)
         self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
+    def test_status_without_known_field_still_confirms_the_run(self) -> None:
+        """`known` is explore's own status field; navigation providers
+        need not send it, and a stateful answer must still count."""
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-noknown"}
+            if tool == "status":
+                return {"state": "SUCCEEDED"}
+            return self._speed_rpc(tool, args)
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        ok, detail = self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+        )
+
+        self.assertTrue(ok)
+        self.assertIn("SUCCEEDED", detail)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
     def test_quantized_session_limit_within_one_point_is_accepted(self) -> None:
         calls = []
 
