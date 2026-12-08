@@ -130,6 +130,10 @@ class ExploreController:
     NAV_CANCEL_WAIT_S = 10.0
     NAV_SPEED_ABS_TOLERANCE_M_S = 1e-9
     NAV_SPEED_REL_TOLERANCE = 1e-8
+    # Providers commonly quantize the session percentage (37.5% -> 38%),
+    # so an applied cap may exceed the request by one percentage point of
+    # the configured maximum and still count as applied.
+    NAV_SPEED_QUANTUM = 0.01
     NAV_GOAL_TIMEOUT_S = 60.0             # minimum per leg
     LEG_TIMEOUT_PER_M_S = 7.0             # per metre of path, above the minimum
     LOOP_QUIET_PERIOD_S = 2.0             # pause between legs
@@ -583,6 +587,7 @@ class ExploreController:
         speed_tolerance = max(
             self.NAV_SPEED_ABS_TOLERANCE_M_S,
             requested_speed_m_s * self.NAV_SPEED_REL_TOLERANCE,
+            max_speed_m_s * self.NAV_SPEED_QUANTUM,
         )
         percentage_tolerance = 100.0 * speed_tolerance / max_speed_m_s
         if (result.get("scope") != "session"
@@ -592,6 +597,14 @@ class ExploreController:
                 or effective_speed_m_s > requested_speed_m_s + speed_tolerance):
             raise RuntimeError(
                 "Nav2 did not safely apply the requested exploration speed cap")
+        if effective_speed_m_s > (requested_speed_m_s
+                                  + self.NAV_SPEED_ABS_TOLERANCE_M_S):
+            # The quantum tolerance above admits a provider that rounds the
+            # session percentage up; say so — for small caps the relative
+            # overshoot can be large (5% floor requested, 6% applied).
+            log.warning(
+                "Nav2 applied a quantized speed cap: requested %.4g m/s, "
+                "effective %.4g m/s", requested_speed_m_s, effective_speed_m_s)
 
     def _restore_nav_speed_limit(self, handle: TaskHandle) -> Optional[str]:
         """Restore and verify the exact session percentage saved for this goal."""
@@ -621,7 +634,12 @@ class ExploreController:
                     and result.get("scope") == "session"
                     and math.isfinite(effective_percentage)
                     and math.isclose(effective_percentage, previous_percentage,
-                                     rel_tol=1e-9, abs_tol=1e-6)):
+                                     rel_tol=1e-9,
+                                     # A quantizing provider may land one
+                                     # grid point off the saved value, just
+                                     # as it may when applying the cap.
+                                     abs_tol=max(1e-6,
+                                                 100.0 * self.NAV_SPEED_QUANTUM))):
                 handle.nav_speed_previous_percentage = None
                 return None
             last_detail = str(result.get("detail", "")).strip()

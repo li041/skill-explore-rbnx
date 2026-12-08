@@ -479,6 +479,124 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertLessEqual(calls[navigate_index][1], 0.15 + 1.5e-9)
         self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
+    def test_quantized_session_limit_within_one_point_is_accepted(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "navigate":
+                calls[-1] = (tool, self.speed_state["effective_linear_speed_mps"])
+                return {"accepted": True, "run_id": "run-quantized"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            if tool == "set_speed_limit" and args["percentage"] == 25.0:
+                # Of Nav2's 0.4 m/s maximum: one percentage point rounds
+                # the requested 25% up to 26% = 0.104 m/s.
+                self.speed_state["effective_percentage"] = 26.0
+                self.speed_state["effective_linear_speed_mps"] = 0.104
+                return {
+                    "accepted": True,
+                    "effective_percentage": 26.0,
+                    "effective_linear_speed_mps": 0.104,
+                    "scope": "session",
+                }
+            return self._speed_rpc(tool, args)
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        ok, _ = self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+        )
+
+        self.assertTrue(ok)
+        navigate_index = next(i for i, call in enumerate(calls)
+                              if call[0] == "navigate")
+        self.assertLessEqual(calls[navigate_index][1], 0.104)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
+    def test_restore_tolerates_one_quantization_point(self) -> None:
+        """A prior session limit that sits off the provider's percentage
+        grid restores to the neighbouring grid point, not to failure."""
+        self.speed_state["effective_percentage"] = 37.5
+        self.speed_state["effective_linear_speed_mps"] = 0.15
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-restore-q"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            if tool == "set_speed_limit" and args["percentage"] == 25.0:
+                self.speed_state["effective_percentage"] = 26.0
+                self.speed_state["effective_linear_speed_mps"] = 0.104
+                return {
+                    "accepted": True,
+                    "effective_percentage": 26.0,
+                    "effective_linear_speed_mps": 0.104,
+                    "scope": "session",
+                }
+            if tool == "set_speed_limit":
+                # The provider quantizes the restore to 38% as well.
+                self.speed_state["effective_percentage"] = 38.0
+                self.speed_state["effective_linear_speed_mps"] = 0.152
+                return {
+                    "accepted": True,
+                    "effective_percentage": 38.0,
+                    "effective_linear_speed_mps": 0.152,
+                    "scope": "session",
+                }
+            return self._speed_rpc(tool, args)
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        ok, _ = self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+        )
+
+        self.assertTrue(ok)
+        self.assertIsNone(handle.nav_speed_previous_percentage)
+        self.assertEqual(self.speed_state["effective_percentage"], 38.0)
+        self.assertEqual(calls[-1][1]["percentage"], 37.5)
+
+    def test_quantized_cap_overshoot_is_logged(self) -> None:
+        """Accepting a rounded-up cap must not happen silently: for a
+        small request the relative overshoot is real speed."""
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "navigate":
+                calls[-1] = (tool, self.speed_state["effective_linear_speed_mps"])
+                return {"accepted": True, "run_id": "run-quantized-log"}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            if tool == "set_speed_limit" and args["percentage"] == 25.0:
+                self.speed_state["effective_percentage"] = 26.0
+                self.speed_state["effective_linear_speed_mps"] = 0.104
+                return {
+                    "accepted": True,
+                    "effective_percentage": 26.0,
+                    "effective_linear_speed_mps": 0.104,
+                    "scope": "session",
+                }
+            return self._speed_rpc(tool, args)
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        with self.assertLogs("explore_rbnx.controller", level="WARNING") as logs:
+            ok, _ = self.controller._nav_navigate_blocking(
+                1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+            )
+
+        self.assertTrue(ok)
+        self.assertTrue(any("quantized speed cap" in line
+                            for line in logs.output))
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
     def test_unreadable_prior_scope_fails_before_any_speed_change(self) -> None:
         self.speed_state["scope"] = "goal"
         handle = self._handle()
