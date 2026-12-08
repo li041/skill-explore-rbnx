@@ -55,9 +55,14 @@ Nav2 maximum speed and current session limit, then applies the requested cap
 to the session before each goal is submitted. The percentage is derived from
 `max_speed_m_s` and `max_linear_speed_mps`. If the requested cap is below
 Nav2's supported minimum, the prior state cannot be read safely, or the cap is
-rejected, Explore reports an error without sending the affected goal. Explore
-restores the exact prior session percentage when a run ends, after success,
-failure, cancellation, timeout or error.
+rejected, Explore reports an error without sending the affected goal. Nav2
+confirms each run is terminal before Explore restores the exact prior session
+percentage, including after success, failure, cancellation, timeout or error.
+
+On cancellation, timeout or a newly blocked goal, Explore waits for Nav2 to
+confirm the run is terminal before restoring speed. If cancellation is
+rejected or the run remains active after the bounded wait, Explore reports an
+error and keeps the speed cap applied.
 
 ## Behaviour
 

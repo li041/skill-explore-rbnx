@@ -36,7 +36,11 @@ from typing import Any, List, Optional, Tuple
 log = logging.getLogger("explore_rbnx.controller")
 
 
-class _NavRunUnaddressableError(RuntimeError):
+class _NavRunStillActiveError(RuntimeError):
+    """Cancellation did not establish a terminal Nav2 run state."""
+
+
+class _NavRunUnaddressableError(_NavRunStillActiveError):
     """Navigation may be active but has no usable run ID."""
 
 
@@ -123,6 +127,7 @@ class ExploreController:
 
     # Navigation legs
     NAV_POLL_PERIOD_S = 1.0
+    NAV_CANCEL_WAIT_S = 10.0
     NAV_SPEED_ABS_TOLERANCE_M_S = 1e-9
     NAV_SPEED_REL_TOLERANCE = 1e-8
     NAV_GOAL_TIMEOUT_S = 60.0             # minimum per leg
@@ -400,13 +405,6 @@ class ExploreController:
                 return True, f"task already in terminal state {t.state} (no-op)"
             t.cancel_requested = True
             t.detail = "cancel requested"
-        # Best-effort: also tell nav to drop its current goal so the
-        # robot stops moving immediately rather than after the leg
-        # finishes.
-        try:
-            self._nav_cancel_rpc(run_id="")
-        except Exception as e:  # noqa: BLE001
-            log.warning("nav cancel rpc failed: %s", e)
         return True, f"cancel requested for {t.task_id}"
 
     def status(self, task_id: Optional[str]) -> Optional[dict]:
@@ -438,9 +436,11 @@ class ExploreController:
         except Exception as e:  # noqa: BLE001
             log.exception("[%s] exploration failed", handle.task_id)
             detail = f"{type(e).__name__}: {e}"
-            if handle.active_nav_run_id:
+            if (handle.active_nav_run_id
+                    and not isinstance(e, _NavRunStillActiveError)):
                 try:
-                    self._nav_cancel_rpc(handle.active_nav_run_id)
+                    self._cancel_nav_run_and_wait(
+                        handle.active_nav_run_id, handle)
                 except Exception as cancel_error:  # noqa: BLE001
                     detail += f"; cancellation cleanup failed: {cancel_error}"
             self._terminate(handle, "error", detail)
@@ -1087,21 +1087,31 @@ class ExploreController:
             deadline = time.time() + timeout_s
             while time.time() < deadline:
                 if cancel_evt.cancel_requested:
-                    self._nav_cancel_rpc(run_id=run_id)
-                    return False, "canceled during nav"
-                if self._goal_blocked(x, y):
+                    terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
+                    return False, f"canceled during nav (Nav2 terminal: {terminal})"
+                try:
+                    blocked = self._goal_blocked(x, y)
+                except Exception as error:  # noqa: BLE001
+                    try:
+                        self._cancel_nav_run_and_wait(run_id, cancel_evt)
+                    except _NavRunStillActiveError as cancel_error:
+                        raise _NavRunStillActiveError(
+                            f"navigation check failed ({error}); {cancel_error}") from error
+                    raise
+                if blocked:
                     # The goal was chosen before the camera saw what is there
                     # (a table top the lidar's map lacks). Driving on puts the
                     # robot against it; give the leg up and choose again.
-                    self._nav_cancel_rpc(run_id=run_id)
-                    return False, "goal now inside an obstacle in the costmap"
+                    terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
+                    return False, ("goal now inside an obstacle in the costmap "
+                                   f"(Nav2 terminal: {terminal})")
                 state = self._nav_terminal_state(run_id)
                 if state:
                     self._mark_nav_run_terminal(cancel_evt)
                     return state == "SUCCEEDED", f"nav terminal: {state}"
                 time.sleep(self.NAV_POLL_PERIOD_S)
-            self._nav_cancel_rpc(run_id=run_id)
-            return False, "leg timeout"
+            terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
+            return False, f"leg timeout (Nav2 terminal: {terminal})"
         finally:
             if cancel_evt.active_nav_run_id is None:
                 restore_error = self._restore_nav_speed_limit(cancel_evt)
@@ -1121,6 +1131,42 @@ class ExploreController:
         with self._lock:
             handle.active_nav_run_id = None
 
+    def _cancel_nav_run_and_wait(self, run_id: str,
+                                 handle: TaskHandle) -> str:
+        """Restore only after the provider confirms the run is terminal."""
+        if not run_id:
+            raise _NavRunUnaddressableError(
+                "cannot safely cancel or query Nav2 with an empty run_id; "
+                "the latest-run fallback could target another caller")
+        terminal = self._nav_terminal_state(run_id)
+        if terminal:
+            self._mark_nav_run_terminal(handle)
+            return terminal
+
+        response = self._mcp_call_sync("cancel", {"run_id": run_id})
+        if not isinstance(response, dict):
+            response = {}
+        if not response.get("accepted", False):
+            detail = str(response.get("detail", "")).strip()
+            suffix = f": {detail}" if detail else ""
+            raise _NavRunStillActiveError(
+                f"Nav2 did not accept cancellation for run {run_id!r}{suffix}; "
+                "the run may still be active and the exploration speed cap is retained")
+
+        deadline = time.monotonic() + self.NAV_CANCEL_WAIT_S
+        while time.monotonic() < deadline:
+            terminal = self._nav_terminal_state(run_id)
+            if terminal:
+                self._mark_nav_run_terminal(handle)
+                return terminal
+            remaining = deadline - time.monotonic()
+            if remaining > 0.0:
+                time.sleep(min(self.NAV_POLL_PERIOD_S, remaining))
+
+        raise _NavRunStillActiveError(
+            f"Nav2 run {run_id!r} remained active or unconfirmed after "
+            f"{self.NAV_CANCEL_WAIT_S:g}s; the exploration speed cap is retained")
+
     def _goal_blocked(self, x: float, y: float) -> bool:
         """Whether the costmap now has a lethal cell within the robot's
         radius of the goal. False without a costmap."""
@@ -1132,9 +1178,6 @@ class ExploreController:
             return False
         gv = self._with_costmap(GridView.from_msg(latest), latest)
         return not is_target_safe(gv, x, y, safe_radius_m=self.robot_radius_m)
-
-    def _nav_cancel_rpc(self, run_id: str = "") -> None:
-        self._mcp_call_sync("cancel", {"run_id": run_id})
 
 
 # ── Helpers ───────────────────────────────────────────────────────────
