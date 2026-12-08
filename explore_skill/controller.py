@@ -251,6 +251,14 @@ class ExploreController:
     def stop_runtime(self) -> None:
         if self._task and self._task.state == "exploring":
             self.cancel(None)
+        elif self._task and self._task.active_nav_run_id:
+            # Shutdown cannot wait out the bounded recovery cancel() now
+            # performs for a leftover run (and a dead nav server would
+            # stretch it further); drop the goal best-effort so the robot
+            # stops, and leave the session limit to an interactive cancel().
+            # _mcp_call_sync never raises; it logs its own failures.
+            self._mcp_call_sync("cancel",
+                                {"run_id": self._task.active_nav_run_id})
         self._stop_evt.set()
         if self._spin_thread:
             self._spin_thread.join(timeout=3.0)
@@ -646,6 +654,7 @@ class ExploreController:
         previous_percentage = handle.nav_speed_previous_percentage
         if handle.active_nav_run_id is not None or previous_percentage is None:
             return None
+
         failure = "Nav2 did not confirm restoration of its prior session speed limit"
         last_error = ""
         last_detail = ""
@@ -1090,13 +1099,11 @@ class ExploreController:
                                  yaw: Optional[float],
                                  timeout_s: float,
                                  cancel_evt: TaskHandle) -> Tuple[bool, str]:
-        """Send a goal via the nav MCP `navigate` tool, then poll the
-        sibling `status` tool until terminal or timeout."""
         try:
             self._apply_nav_speed_limit(cancel_evt)
             if cancel_evt.cancel_requested:
                 return False, "canceled before nav submission"
-            # Navigate.srv carries a PoseStamped (`goal`) — encode xy in
+            # Navigate.srv carries a PoseStamped (`goal`). Encode xy in
             # position and yaw as a unit quaternion. An identity quaternion
             # means yaw 0 rather than "any heading".
             if yaw is not None:
@@ -1248,7 +1255,6 @@ class ExploreController:
             return False
         gv = self._with_costmap(GridView.from_msg(latest), latest)
         return not is_target_safe(gv, x, y, safe_radius_m=self.robot_radius_m)
-
 
 # ── Helpers ───────────────────────────────────────────────────────────
 # A hung nav or Scene server must not hang the task: without a bound the

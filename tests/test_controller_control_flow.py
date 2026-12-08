@@ -845,6 +845,18 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertIn("no-op", message)
         self.assertEqual(calls, [])
 
+    def test_stop_runtime_cancels_a_leftover_nav_run(self) -> None:
+        calls = []
+        self.controller._mcp_call_sync = (
+            lambda tool, args: calls.append((tool, args)) or {})
+        handle = self._handle()
+        handle.state = "error"
+        handle.active_nav_run_id = "run-shutdown"
+        self.controller._task = handle
+        self.controller.stop_runtime()
+
+        self.assertIn(("cancel", {"run_id": "run-shutdown"}), calls)
+
     def test_status_without_known_field_still_confirms_the_run(self) -> None:
         """`known` is explore's own status field; navigation providers
         need not send it, and a stateful answer must still count."""
