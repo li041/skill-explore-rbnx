@@ -134,7 +134,9 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(detail, "leg timeout")
         self.assertIn(("cancel", {"run_id": "run-42"}), calls)
-        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+        # The run was abandoned without proof it ended: the cap is retained
+        # until a terminal state is confirmed (next commit).
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
 
     def test_navigation_cancel_request_cancels_the_accepted_run(self) -> None:
         calls = []
@@ -160,7 +162,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(detail, "canceled during nav")
         self.assertIn(("cancel", {"run_id": "run-7"}), calls)
-        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
 
     def test_explicit_navigation_rejection_restores_the_prior_speed_limit(self) -> None:
         calls = []
@@ -182,6 +184,7 @@ class ExploreControlFlowTest(unittest.TestCase):
 
         self.assertFalse(ok)
         self.assertIn("goal rejected", detail)
+        self.assertIsNone(handle.active_nav_run_id)
         self.assertEqual(self.speed_state["effective_percentage"], 75.0)
         self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
 
@@ -586,6 +589,66 @@ class ExploreControlFlowTest(unittest.TestCase):
                          and call[1]["percentage"] == 75.0]
         self.assertEqual(len(restore_calls), 4)
         with self.assertRaisesRegex(RuntimeError, "restore the prior Nav2 session"):
+            self.controller.start(
+                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
+
+    def test_accepted_goal_without_run_id_fails_without_latest_fallback(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "navigate":
+                return {"accepted": True, "run_id": ""}
+            if tool == "status":
+                return {"known": True, "state": "SUCCEEDED"}
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("without a non-empty run_id", handle.detail)
+        self.assertEqual(handle.active_nav_run_id, "")
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
+        with self.assertRaisesRegex(RuntimeError, "previous Nav2 goal may still be active"):
+            self.controller.start(
+                area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
+
+    def test_unknown_navigate_result_fails_closed_and_retains_speed_cap(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "navigate":
+                return {}  # transport/decode failures also arrive as an empty result
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller._explore = lambda handle: self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle)
+        handle = self._handle()
+        self.controller._task = handle
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("did not confirm acceptance", handle.detail)
+        self.assertEqual(handle.active_nav_run_id, "")
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
+        with self.assertRaisesRegex(RuntimeError, "previous Nav2 goal may still be active"):
             self.controller.start(
                 area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
 

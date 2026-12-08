@@ -112,6 +112,11 @@ Optional, used when atlas has them and skipped otherwise:
 The navigation provider must also expose these MCP contracts for Explore to
 start driving. They are checked when a task starts, so a provider without
 speed-limit control produces a task error before any goal is sent.
+Accepted navigation responses must include a stable, non-empty `run_id`.
+Without one, Explore reports an error and retains its speed cap. It does not
+use the empty-ID “latest run” fallback, which could refer to another caller's
+run. The controller rejects subsequent Explore tasks because it
+cannot prove that the unaddressed run has ended.
 
 | contract                                      | use                                              |
 |-----------------------------------------------|--------------------------------------------------|
