@@ -19,9 +19,8 @@ Threading:
   - heartbeat thread (in atlas_bridge): unrelated.
 
 Nav integration:
-  The skill calls service/navigation/navigate and its status/cancel controls as
-  gRPC RPCs against the endpoints atlas resolved at startup. We do
-  NOT subscribe to /goal_pose or /cmd_vel — that would skip the nav
+  The skill calls navigation MCP contracts resolved through atlas. It does
+  NOT subscribe to /goal_pose or /cmd_vel — that would skip the navigation
   service's contract surface and break the abstraction.
 """
 from __future__ import annotations
@@ -43,6 +42,9 @@ class TaskHandle:
     started_at: float
     timeout_s: float                  # 0 = no timeout
     max_speed_m_s: float
+    nav_speed_cap_percentage: Optional[float] = None
+    nav_configured_max_speed_m_s: Optional[float] = None
+    nav_min_speed_percentage: Optional[float] = None
     state: str = "exploring"          # exploring | done | timeout | canceled | error
     detail: str = "started"
     last_target_xy: Optional[Tuple[float, float]] = None
@@ -113,6 +115,8 @@ class ExploreController:
 
     # Navigation legs
     NAV_POLL_PERIOD_S = 1.0
+    NAV_SPEED_ABS_TOLERANCE_M_S = 1e-9
+    NAV_SPEED_REL_TOLERANCE = 1e-8
     NAV_GOAL_TIMEOUT_S = 60.0             # minimum per leg
     LEG_TIMEOUT_PER_M_S = 7.0             # per metre of path, above the minimum
     LOOP_QUIET_PERIOD_S = 2.0             # pause between legs
@@ -128,6 +132,8 @@ class ExploreController:
                  nav_navigate_endpoint: str,
                  nav_status_endpoint: str,
                  nav_cancel_endpoint: str,
+                 nav_get_speed_limit_endpoint: Optional[str] = None,
+                 nav_set_speed_limit_endpoint: Optional[str] = None,
                  scene_objects_endpoint: Optional[str] = None,
                  strategy: Optional[str] = None,
                  robot_radius_m: Optional[float] = None,
@@ -148,7 +154,7 @@ class ExploreController:
         self._latest_costmap: Any = None
         self._costmap_received = 0.0
         self._costmap_notes: set = set()
-        # All three nav endpoints typically point at the same FastMCP
+        # Navigation endpoints typically point at the same FastMCP
         # server (http://host:port/mcp/) — atlas hands us the URL each
         # tool registered under. Keep separate fields so a future
         # multi-endpoint nav setup (e.g. nav2-wrapper for some modes,
@@ -157,6 +163,8 @@ class ExploreController:
             "navigate": nav_navigate_endpoint,
             "status":   nav_status_endpoint,
             "cancel":   nav_cancel_endpoint,
+            "get_speed_limit": nav_get_speed_limit_endpoint,
+            "set_speed_limit": nav_set_speed_limit_endpoint,
         }
         # Optional: Scene sees what the lidar cannot. None means this
         # deployment has no Scene, and exploration proceeds without the
@@ -406,6 +414,7 @@ class ExploreController:
         error: a thread that dies quietly leaves it exploring for good, which
         refuses every new task and any cancel."""
         try:
+            self._prepare_nav_speed_limit(handle)
             self._explore(handle)
         except Exception as e:  # noqa: BLE001
             log.exception("[%s] exploration failed", handle.task_id)
@@ -414,6 +423,127 @@ class ExploreController:
             except Exception:  # noqa: BLE001 — navigation may be what failed
                 pass
             self._terminate(handle, "error", f"{type(e).__name__}: {e}")
+
+    def _nav_speed_limit_state(self) -> Tuple[float, float, float]:
+        """Return Nav2's configured maximum, minimum percentage and session limit."""
+        if (not self._nav_endpoints["get_speed_limit"]
+                or not self._nav_endpoints["set_speed_limit"]):
+            raise RuntimeError(
+                "Nav2 speed-limit controls are unavailable; refusing to drive "
+                "without applying max_speed_m_s")
+
+        current = self._mcp_call_sync("get_speed_limit", {})
+        if not isinstance(current, dict):
+            current = {}
+        if not current.get("available", False):
+            detail = str(current.get("detail", "")).strip()
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(
+                f"Nav2 speed-limit state is unavailable before driving{suffix}")
+        if current.get("scope") != "session":
+            raise RuntimeError(
+                "cannot safely save the prior Nav2 session speed limit while "
+                f"the reported scope is {current.get('scope')!r}")
+
+        try:
+            max_speed_m_s = float(current["max_linear_speed_mps"])
+            min_percentage = float(current["min_percentage"])
+            previous_percentage = float(current["effective_percentage"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise RuntimeError(
+                "Nav2 returned incomplete speed-limit state") from e
+        if (not math.isfinite(max_speed_m_s) or max_speed_m_s <= 0.0
+                or not math.isfinite(min_percentage)
+                or min_percentage <= 0.0 or min_percentage > 100.0
+                or not math.isfinite(previous_percentage)
+                or previous_percentage < min_percentage
+                or previous_percentage > 100.0):
+            raise RuntimeError("Nav2 returned invalid speed-limit bounds")
+
+        return max_speed_m_s, min_percentage, previous_percentage
+
+    def _prepare_nav_speed_limit(self, handle: TaskHandle) -> None:
+        """Validate the requested cap and provider state before any goal."""
+        max_speed_m_s, min_percentage, _ = self._nav_speed_limit_state()
+        try:
+            requested_speed_m_s = float(handle.max_speed_m_s)
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(
+                f"max_speed_m_s must be positive and finite, got "
+                f"{handle.max_speed_m_s!r}") from e
+        if not math.isfinite(requested_speed_m_s) or requested_speed_m_s <= 0.0:
+            raise RuntimeError(
+                f"max_speed_m_s must be positive and finite, got "
+                f"{handle.max_speed_m_s!r}")
+
+        requested_percentage = min(
+            100.0, requested_speed_m_s / max_speed_m_s * 100.0)
+        if max_speed_m_s * requested_percentage / 100.0 > requested_speed_m_s:
+            requested_percentage = math.nextafter(requested_percentage, 0.0)
+        if requested_percentage < min_percentage:
+            minimum_speed_m_s = max_speed_m_s * min_percentage / 100.0
+            raise RuntimeError(
+                f"max_speed_m_s={requested_speed_m_s:g} is below Nav2's "
+                f"minimum supported speed {minimum_speed_m_s:g} m/s "
+                f"({min_percentage:g}%)")
+
+        handle.nav_speed_cap_percentage = requested_percentage
+        handle.nav_configured_max_speed_m_s = max_speed_m_s
+        handle.nav_min_speed_percentage = min_percentage
+
+    def _apply_nav_speed_limit(self, handle: TaskHandle) -> None:
+        """Cap the session before submitting each goal."""
+        if (handle.nav_speed_cap_percentage is None
+                or handle.nav_configured_max_speed_m_s is None
+                or handle.nav_min_speed_percentage is None):
+            raise RuntimeError("Nav2 exploration speed cap was not prepared")
+        max_speed_m_s, min_percentage, previous_percentage = (
+            self._nav_speed_limit_state())
+        requested_speed_m_s = float(handle.max_speed_m_s)
+        if (not math.isclose(max_speed_m_s,
+                             handle.nav_configured_max_speed_m_s,
+                             rel_tol=1e-9, abs_tol=1e-6)
+                or not math.isclose(min_percentage,
+                                    handle.nav_min_speed_percentage,
+                                    rel_tol=1e-9, abs_tol=1e-6)):
+            raise RuntimeError(
+                "Nav2 speed-limit configuration changed before the next goal")
+        if handle.nav_speed_cap_percentage < min_percentage:
+            raise RuntimeError(
+                "Nav2 minimum supported speed changed before the next goal")
+
+        # Keep a slower session policy in force.
+        requested_percentage = min(handle.nav_speed_cap_percentage,
+                                   previous_percentage)
+        result = self._mcp_call_sync("set_speed_limit", {
+            "percentage": requested_percentage,
+            "run_id": "",
+            "persist": True,
+        })
+        if not isinstance(result, dict):
+            result = {}
+        if not result.get("accepted", False):
+            detail = str(result.get("detail", "")).strip()
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"Nav2 rejected the exploration speed cap{suffix}")
+        try:
+            effective_percentage = float(result["effective_percentage"])
+            effective_speed_m_s = float(result["effective_linear_speed_mps"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise RuntimeError(
+                "Nav2 returned incomplete state after applying the speed cap") from e
+        speed_tolerance = max(
+            self.NAV_SPEED_ABS_TOLERANCE_M_S,
+            requested_speed_m_s * self.NAV_SPEED_REL_TOLERANCE,
+        )
+        percentage_tolerance = 100.0 * speed_tolerance / max_speed_m_s
+        if (result.get("scope") != "session"
+                or not math.isfinite(effective_percentage)
+                or not math.isfinite(effective_speed_m_s)
+                or effective_percentage > requested_percentage + percentage_tolerance
+                or effective_speed_m_s > requested_speed_m_s + speed_tolerance):
+            raise RuntimeError(
+                "Nav2 did not safely apply the requested exploration speed cap")
 
     def _explore(self, handle: TaskHandle) -> None:
         """Explore until no frontier is worth a visit, then end the task.
@@ -785,8 +915,17 @@ class ExploreController:
         MCP handler threads, each with its own event loop, and every
         call already opens its own MCP session."""
         from fastmcp import Client
-        # All three endpoints typically share the same base URL.
-        async with Client(self._nav_endpoints["navigate"]) as c:
+        endpoint_key = {
+            "navigate": "navigate",
+            "status": "status",
+            "cancel": "cancel",
+            "get_speed_limit": "get_speed_limit",
+            "set_speed_limit": "set_speed_limit",
+        }.get(tool, "navigate")
+        endpoint = self._nav_endpoints[endpoint_key]
+        if not endpoint:
+            return {}
+        async with Client(endpoint) as c:
             result = await c.call_tool(tool, args)
             # FastMCP returns a list of TextContent; the tool returned
             # JSON-serialised dict in its sole entry.
@@ -812,10 +951,12 @@ class ExploreController:
                                  cancel_evt: TaskHandle) -> Tuple[bool, str]:
         """Send a goal via the nav MCP `navigate` tool, then poll the
         sibling `status` tool until terminal or timeout."""
+        self._apply_nav_speed_limit(cancel_evt)
+        if cancel_evt.cancel_requested:
+            return False, "canceled before nav submission"
         # Navigate.srv carries a PoseStamped (`goal`) — encode xy in
-        # position and yaw as a unit quaternion in orientation. The nav
-        # service reads the identity quaternion (yaw=None) as yaw 0, not
-        # as "any heading", so callers that care must pass one.
+        # position and yaw as a unit quaternion. An identity quaternion
+        # means yaw 0 rather than "any heading".
         if yaw is not None:
             qz, qw = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
         else:

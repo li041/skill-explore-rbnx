@@ -29,9 +29,40 @@ class ExploreControlFlowTest(unittest.TestCase):
             nav_navigate_endpoint="http://127.0.0.1:1/mcp/",
             nav_status_endpoint="http://127.0.0.1:1/mcp/",
             nav_cancel_endpoint="http://127.0.0.1:1/mcp/",
+            nav_get_speed_limit_endpoint="http://127.0.0.1:1/mcp/",
+            nav_set_speed_limit_endpoint="http://127.0.0.1:1/mcp/",
         )
+        self.speed_state = {
+            "available": True,
+            "max_linear_speed_mps": 0.4,
+            "min_percentage": 20.0,
+            "effective_percentage": 75.0,
+            "effective_linear_speed_mps": 0.3,
+            "scope": "session",
+        }
+        self.speed_events = []
+        self.controller._mcp_call_sync = self._speed_rpc
         self.controller._latest_pose_xyyaw = (1.0, 2.0, 0.0)
         self.controller._latest_map = object()
+
+    def _speed_rpc(self, tool, args):
+        if tool == "get_speed_limit":
+            self.speed_events.append((tool, dict(self.speed_state)))
+            return dict(self.speed_state)
+        if tool == "set_speed_limit":
+            percentage = float(args["percentage"])
+            self.speed_state["effective_percentage"] = percentage
+            self.speed_state["effective_linear_speed_mps"] = (
+                self.speed_state["max_linear_speed_mps"] * percentage / 100.0)
+            self.speed_events.append((tool, dict(args)))
+            return {
+                "accepted": True,
+                "effective_percentage": percentage,
+                "effective_linear_speed_mps": self.speed_state[
+                    "effective_linear_speed_mps"],
+                "scope": "session",
+            }
+        return {}
 
     def _handle(self, legs: int = 0) -> TaskHandle:
         return TaskHandle(
@@ -42,13 +73,11 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_a_failure_in_the_task_ends_it_with_an_error(self) -> None:
         """A dead thread would leave the task exploring for good."""
         handle = self._handle()
-        cancels = []
         self.controller._explore = lambda h: 1 / 0
-        self.controller._nav_cancel_rpc = lambda run_id="": cancels.append(run_id)
         self.controller._run_task(handle)
         self.assertEqual(handle.state, "error")
         self.assertIn("ZeroDivisionError", handle.detail)
-        self.assertEqual(len(cancels), 1)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
 
     def test_where_it_has_been_follows_the_map_when_its_origin_moves(self) -> None:
         """A growing SLAM map moves its origin; the cells marked visited
@@ -75,37 +104,54 @@ class ExploreControlFlowTest(unittest.TestCase):
 
     def test_navigation_timeout_cancels_the_accepted_run(self) -> None:
         calls = []
+        cancel_requested = False
 
         def rpc(tool, args):
+            nonlocal cancel_requested
             calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
             if tool == "navigate":
                 return {"accepted": True, "run_id": "run-42"}
             if tool == "status":
-                return {"state": "RUNNING"}
-            return {"accepted": True}
+                return {"known": True,
+                        "state": "CANCELED" if cancel_requested else "RUNNING"}
+            if tool == "cancel":
+                cancel_requested = True
+                return {"accepted": True}
+            return {}
 
         self.controller._mcp_call_sync = rpc
         self.controller.NAV_POLL_PERIOD_S = 0.001
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
         ok, detail = self.controller._nav_navigate_blocking(
             1.0, 2.0, yaw=None, timeout_s=0.003,
-            cancel_evt=self._handle(),
+            cancel_evt=handle,
         )
 
         self.assertFalse(ok)
         self.assertEqual(detail, "leg timeout")
         self.assertIn(("cancel", {"run_id": "run-42"}), calls)
+        # The cap is applied for the leg; restoring it is a separate step.
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
 
     def test_navigation_cancel_request_cancels_the_accepted_run(self) -> None:
         calls = []
 
         def rpc(tool, args):
             calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
             if tool == "navigate":
+                handle.cancel_requested = True
                 return {"accepted": True, "run_id": "run-7"}
-            return {"state": "RUNNING"}
+            if tool == "cancel":
+                return {"accepted": True}
+            return {}
 
         handle = self._handle()
-        handle.cancel_requested = True
+        self.controller._prepare_nav_speed_limit(handle)
         self.controller._mcp_call_sync = rpc
         ok, detail = self.controller._nav_navigate_blocking(
             1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
@@ -114,6 +160,30 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(detail, "canceled during nav")
         self.assertIn(("cancel", {"run_id": "run-7"}), calls)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+
+    def test_explicit_navigation_rejection_keeps_the_applied_cap(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool in ("get_speed_limit", "set_speed_limit"):
+                return self._speed_rpc(tool, args)
+            if tool == "navigate":
+                return {"accepted": False, "detail": "goal rejected"}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        ok, detail = self.controller._nav_navigate_blocking(
+            1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+        )
+
+        self.assertFalse(ok)
+        self.assertIn("goal rejected", detail)
+        self.assertEqual(self.speed_state["effective_percentage"], 25.0)
+        self.assertFalse(any(tool in ("status", "cancel") for tool, _ in calls))
 
     def _run_with_nav(self, nav, map_msg=None, pose=(5.0, 5.0, 0.0),
                       timeout_s=None):
@@ -262,6 +332,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         async def hang(tool, args):
             await asyncio.sleep(60)
 
+        del self.controller._mcp_call_sync
         self.controller._mcp_call = hang
         with patch.object(ctl, "MCP_CALL_TIMEOUT_S", 0.05):
             started = time.time()
@@ -277,6 +348,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         async def fake_call(tool, args):
             return {"tool": tool, "args": args}
 
+        del self.controller._mcp_call_sync
         self.controller._mcp_call = fake_call
 
         async def handler():
@@ -284,6 +356,71 @@ class ExploreControlFlowTest(unittest.TestCase):
 
         self.assertEqual(asyncio.run(handler()),
                          {"tool": "cancel", "args": {"run_id": ""}})
+
+    def test_unreadable_prior_scope_fails_before_any_speed_change(self) -> None:
+        self.speed_state["scope"] = "goal"
+        handle = self._handle()
+        with self.assertRaisesRegex(RuntimeError, "cannot safely save"):
+            self.controller._prepare_nav_speed_limit(handle)
+        self.assertFalse(any(event[0] == "set_speed_limit"
+                             for event in self.speed_events))
+
+    def test_task_reports_unreadable_speed_state_before_explore_starts(self) -> None:
+        self.speed_state["scope"] = "goal"
+        handle = self._handle()
+        explored = []
+        self.controller._explore = lambda h: explored.append(h)
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("cannot safely save the prior Nav2 session", handle.detail)
+        self.assertEqual(explored, [])
+
+    def test_missing_speed_limit_controls_fail_before_explore_starts(self) -> None:
+        self.controller._nav_endpoints["get_speed_limit"] = None
+        handle = self._handle()
+        explored = []
+        self.controller._explore = lambda h: explored.append(h)
+        self.controller._run_task(handle)
+
+        self.assertEqual(handle.state, "error")
+        self.assertIn("speed-limit controls are unavailable", handle.detail)
+        self.assertEqual(explored, [])
+
+    def test_cap_below_nav_minimum_fails_before_any_speed_change(self) -> None:
+        self.speed_state["min_percentage"] = 30.0
+        handle = self._handle()  # 0.1 m/s is 25% of Nav2's 0.4 m/s maximum
+        with self.assertRaisesRegex(RuntimeError, "below Nav2's minimum"):
+            self.controller._prepare_nav_speed_limit(handle)
+        self.assertFalse(any(event[0] == "set_speed_limit"
+                             for event in self.speed_events))
+
+    def test_session_limit_that_would_exceed_cap_is_rejected_before_navigate(self) -> None:
+        calls = []
+
+        def rpc(tool, args):
+            calls.append((tool, args))
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "unexpected"}
+            if tool == "set_speed_limit" and args["percentage"] == 25.0:
+                self.speed_state["effective_percentage"] = 30.0
+                return {
+                    "accepted": True,
+                    "effective_percentage": 30.0,
+                    "effective_linear_speed_mps": 0.12,
+                    "scope": "session",
+                }
+            return self._speed_rpc(tool, args)
+
+        self.controller._mcp_call_sync = rpc
+        handle = self._handle()
+        self.controller._prepare_nav_speed_limit(handle)
+        with self.assertRaisesRegex(RuntimeError, "did not safely apply"):
+            self.controller._nav_navigate_blocking(
+                1.0, 2.0, yaw=None, timeout_s=1.0, cancel_evt=handle,
+            )
+
+        self.assertFalse(any(tool == "navigate" for tool, _ in calls))
 
 
 if __name__ == "__main__":
