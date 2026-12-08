@@ -1147,6 +1147,11 @@ class ExploreController:
         state = str(response.get("state", "")).upper()
         if state in ("SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"):
             return state
+        if response.get("known") is False:
+            # The provider no longer has a record of this run, so it cannot
+            # be executing it. Whether it reached the goal is unknowable;
+            # what matters here is that the run ended.
+            return "UNTRACKED"
         return None
 
     def _mark_nav_run_terminal(self, handle: TaskHandle) -> None:
@@ -1170,6 +1175,14 @@ class ExploreController:
             response = {}
         if not response.get("accepted", False):
             detail = str(response.get("detail", "")).strip()
+            # Some providers prune a run's record as soon as it ends, then
+            # reject the cancel of that already-finished run. Re-check
+            # before declaring the run still active; UNTRACKED comes back
+            # from the status check itself.
+            terminal = self._nav_terminal_state(run_id)
+            if terminal:
+                self._mark_nav_run_terminal(handle)
+                return terminal
             suffix = f": {detail}" if detail else ""
             raise _NavRunStillActiveError(
                 f"Nav2 did not accept cancellation for run {run_id!r}{suffix}; "
