@@ -46,6 +46,10 @@ OPTIONAL_INPUTS = {
     # Navigation's global costmap: table tops the head camera saw, which
     # the lidar's map lacks. Without it goals are placed on the map alone.
     "costmap": ("robonix/service/navigation/costmap", "ros2"),
+    # Nav2's session speed limit is set before every goal and restored when
+    # each navigation run ends.
+    "nav_get_speed_limit": ("robonix/service/navigation/get_speed_limit", "mcp"),
+    "nav_set_speed_limit": ("robonix/service/navigation/set_speed_limit", "mcp"),
 }
 
 
@@ -262,6 +266,8 @@ def activate():
             nav_navigate_endpoint=inputs["nav_navigate"],
             nav_status_endpoint=inputs["nav_status"],
             nav_cancel_endpoint=inputs["nav_cancel"],
+            nav_get_speed_limit_endpoint=optional.get("nav_get_speed_limit"),
+            nav_set_speed_limit_endpoint=optional.get("nav_set_speed_limit"),
             scene_objects_endpoint=optional.get("scene_objects"),
             strategy=_config.get("strategy"),
             mrtsp=_config.get("mrtsp"),

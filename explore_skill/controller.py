@@ -19,9 +19,8 @@ Threading:
   - heartbeat thread (in atlas_bridge): unrelated.
 
 Nav integration:
-  The skill calls service/navigation/navigate and its status/cancel controls as
-  gRPC RPCs against the endpoints atlas resolved at startup. We do
-  NOT subscribe to /goal_pose or /cmd_vel — that would skip the nav
+  The skill calls navigation MCP contracts resolved through atlas. It does
+  NOT subscribe to /goal_pose or /cmd_vel — that would skip the navigation
   service's contract surface and break the abstraction.
 """
 from __future__ import annotations
@@ -37,12 +36,27 @@ from typing import Any, List, Optional, Tuple
 log = logging.getLogger("explore_rbnx.controller")
 
 
+class _NavRunStillActiveError(RuntimeError):
+    """Cancellation did not establish a terminal Nav2 run state."""
+
+
+class _NavRunUnaddressableError(_NavRunStillActiveError):
+    """Navigation may be active but has no usable run ID."""
+
+
 @dataclass
 class TaskHandle:
     task_id: str
     started_at: float
     timeout_s: float                  # 0 = no timeout
     max_speed_m_s: float
+    nav_speed_previous_percentage: Optional[float] = None
+    nav_speed_cap_percentage: Optional[float] = None
+    nav_configured_max_speed_m_s: Optional[float] = None
+    nav_min_speed_percentage: Optional[float] = None
+    active_nav_run_id: Optional[str] = None
+    terminal_state: Optional[str] = None
+    terminal_detail: str = ""
     state: str = "exploring"          # exploring | done | timeout | canceled | error
     detail: str = "started"
     last_target_xy: Optional[Tuple[float, float]] = None
@@ -113,6 +127,13 @@ class ExploreController:
 
     # Navigation legs
     NAV_POLL_PERIOD_S = 1.0
+    NAV_CANCEL_WAIT_S = 10.0
+    NAV_SPEED_ABS_TOLERANCE_M_S = 1e-9
+    NAV_SPEED_REL_TOLERANCE = 1e-8
+    # Providers commonly quantize the session percentage (37.5% -> 38%),
+    # so an applied cap may exceed the request by one percentage point of
+    # the configured maximum and still count as applied.
+    NAV_SPEED_QUANTUM = 0.01
     NAV_GOAL_TIMEOUT_S = 60.0             # minimum per leg
     LEG_TIMEOUT_PER_M_S = 7.0             # per metre of path, above the minimum
     LOOP_QUIET_PERIOD_S = 2.0             # pause between legs
@@ -128,6 +149,8 @@ class ExploreController:
                  nav_navigate_endpoint: str,
                  nav_status_endpoint: str,
                  nav_cancel_endpoint: str,
+                 nav_get_speed_limit_endpoint: Optional[str] = None,
+                 nav_set_speed_limit_endpoint: Optional[str] = None,
                  scene_objects_endpoint: Optional[str] = None,
                  strategy: Optional[str] = None,
                  robot_radius_m: Optional[float] = None,
@@ -148,7 +171,7 @@ class ExploreController:
         self._latest_costmap: Any = None
         self._costmap_received = 0.0
         self._costmap_notes: set = set()
-        # All three nav endpoints typically point at the same FastMCP
+        # Navigation endpoints typically point at the same FastMCP
         # server (http://host:port/mcp/) — atlas hands us the URL each
         # tool registered under. Keep separate fields so a future
         # multi-endpoint nav setup (e.g. nav2-wrapper for some modes,
@@ -157,6 +180,8 @@ class ExploreController:
             "navigate": nav_navigate_endpoint,
             "status":   nav_status_endpoint,
             "cancel":   nav_cancel_endpoint,
+            "get_speed_limit": nav_get_speed_limit_endpoint,
+            "set_speed_limit": nav_set_speed_limit_endpoint,
         }
         # Optional: Scene sees what the lidar cannot. None means this
         # deployment has no Scene, and exploration proceeds without the
@@ -226,6 +251,14 @@ class ExploreController:
     def stop_runtime(self) -> None:
         if self._task and self._task.state == "exploring":
             self.cancel(None)
+        elif self._task and self._task.active_nav_run_id:
+            # Shutdown cannot wait out the bounded recovery cancel() now
+            # performs for a leftover run (and a dead nav server would
+            # stretch it further); drop the goal best-effort so the robot
+            # stops, and leave the session limit to an interactive cancel().
+            # _mcp_call_sync never raises; it logs its own failures.
+            self._mcp_call_sync("cancel",
+                                {"run_id": self._task.active_nav_run_id})
         self._stop_evt.set()
         if self._spin_thread:
             self._spin_thread.join(timeout=3.0)
@@ -345,6 +378,17 @@ class ExploreController:
                     f"another exploration task is already running "
                     f"(task_id={self._task.task_id}). Call cancel() "
                     f"before starting a new one.")
+            if (self._task is not None
+                    and self._task.active_nav_run_id is not None):
+                raise RuntimeError(
+                    "a previous Nav2 goal may still be active; refusing to "
+                    "start another exploration")
+            if (self._task is not None
+                    and self._task.nav_speed_previous_percentage is not None):
+                raise RuntimeError(
+                    "the previous Explore task could not restore the prior "
+                    "Nav2 session speed limit; restore it before starting "
+                    "another exploration")
             # Reset visited history for the new task so we don't carry
             # over stale cells from a prior incomplete run.
             self._visited_xy = set()
@@ -363,6 +407,9 @@ class ExploreController:
         return handle
 
     def cancel(self, task_id: Optional[str]) -> Tuple[bool, str]:
+        run_to_cancel: Optional[str] = None
+        leftover = False
+        message = ""
         with self._lock:
             t = self._task
             if t is None:
@@ -370,17 +417,42 @@ class ExploreController:
             if task_id and t.task_id != task_id:
                 return False, f"task_id mismatch (active={t.task_id})"
             if t.state != "exploring":
-                return True, f"task already in terminal state {t.state} (no-op)"
-            t.cancel_requested = True
-            t.detail = "cancel requested"
-        # Best-effort: also tell nav to drop its current goal so the
-        # robot stops moving immediately rather than after the leg
-        # finishes.
-        try:
-            self._nav_cancel_rpc(run_id="")
-        except Exception as e:  # noqa: BLE001
-            log.warning("nav cancel rpc failed: %s", e)
-        return True, f"cancel requested for {t.task_id}"
+                # Idempotent for the task itself, but a task that ended
+                # without proving its run terminal can leave Nav2 driving;
+                # recover that run here — the task thread that would have
+                # is gone.
+                run_to_cancel = t.active_nav_run_id or None
+                if run_to_cancel is None:
+                    return True, (
+                        f"task already in terminal state {t.state} (no-op)")
+                leftover = True
+                message = (f"task already in terminal state {t.state}; "
+                           f"cancelling leftover nav run {run_to_cancel!r}")
+            else:
+                t.cancel_requested = True
+                t.detail = "cancel requested"
+                run_to_cancel = t.active_nav_run_id or None
+                message = f"cancel requested for {t.task_id}"
+        if leftover:
+            # See the run through to a terminal state, then give the
+            # session the speed limit this task had been holding — the
+            # cap is shared with every other consumer of the session.
+            try:
+                terminal = self._cancel_nav_run_and_wait(run_to_cancel, t)
+            except Exception as e:  # noqa: BLE001
+                return False, f"{message}; {e}"
+            message += f" (Nav2 terminal: {terminal})"
+            restore_error = self._restore_nav_speed_limit(t)
+            if restore_error:
+                return True, f"{message}; {restore_error}"
+            return True, f"{message}; session speed limit restored"
+        # Best-effort: tell nav to drop the goal it is actually driving so
+        # the robot stops now rather than at the task thread's next poll.
+        # Only the tracked run_id — never the empty-ID latest-run fallback.
+        # _mcp_call_sync never raises; it logs its own failures.
+        if run_to_cancel:
+            self._mcp_call_sync("cancel", {"run_id": run_to_cancel})
+        return True, message
 
     def status(self, task_id: Optional[str]) -> Optional[dict]:
         with self._lock:
@@ -406,14 +478,223 @@ class ExploreController:
         error: a thread that dies quietly leaves it exploring for good, which
         refuses every new task and any cancel."""
         try:
+            self._prepare_nav_speed_limit(handle)
             self._explore(handle)
         except Exception as e:  # noqa: BLE001
             log.exception("[%s] exploration failed", handle.task_id)
+            detail = f"{type(e).__name__}: {e}"
+            if (handle.active_nav_run_id
+                    and not isinstance(e, _NavRunStillActiveError)):
+                try:
+                    self._cancel_nav_run_and_wait(
+                        handle.active_nav_run_id, handle)
+                except Exception as cancel_error:  # noqa: BLE001
+                    detail += f"; cancellation cleanup failed: {cancel_error}"
+            self._terminate(handle, "error", detail)
+        finally:
+            if handle.active_nav_run_id is not None:
+                if handle.active_nav_run_id:
+                    restore_error = (
+                        f"Nav2 run {handle.active_nav_run_id!r} may still be active; "
+                        "exploration speed cap retained")
+                else:
+                    restore_error = (
+                        "Nav2 may have accepted a goal without a usable run_id; "
+                        "exploration speed cap retained")
+            else:
+                restore_error = self._restore_nav_speed_limit(handle)
+            with self._lock:
+                if handle.terminal_state is None:
+                    handle.terminal_state = "error"
+                    handle.terminal_detail = "task exited without a terminal state"
+                if restore_error and restore_error not in handle.terminal_detail:
+                    handle.terminal_state = "error"
+                    handle.terminal_detail = (
+                        f"{handle.terminal_detail}; {restore_error}"
+                        if handle.terminal_detail else restore_error)
+                handle.state = handle.terminal_state
+                handle.detail = handle.terminal_detail
+            log.info("[%s] task %s: %s", handle.task_id,
+                     handle.state, handle.detail)
+
+    def _nav_speed_limit_state(self) -> Tuple[float, float, float]:
+        """Return Nav2's configured maximum, minimum percentage and session limit."""
+        if (not self._nav_endpoints["get_speed_limit"]
+                or not self._nav_endpoints["set_speed_limit"]):
+            raise RuntimeError(
+                "Nav2 speed-limit controls are unavailable; refusing to drive "
+                "without applying max_speed_m_s")
+
+        current = self._mcp_call_sync("get_speed_limit", {})
+        if not isinstance(current, dict):
+            current = {}
+        if not current.get("available", False):
+            detail = str(current.get("detail", "")).strip()
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(
+                f"Nav2 speed-limit state is unavailable before driving{suffix}")
+        if current.get("scope") != "session":
+            raise RuntimeError(
+                "cannot safely save the prior Nav2 session speed limit while "
+                f"the reported scope is {current.get('scope')!r}")
+
+        try:
+            max_speed_m_s = float(current["max_linear_speed_mps"])
+            min_percentage = float(current["min_percentage"])
+            previous_percentage = float(current["effective_percentage"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise RuntimeError(
+                "Nav2 returned incomplete speed-limit state") from e
+        if (not math.isfinite(max_speed_m_s) or max_speed_m_s <= 0.0
+                or not math.isfinite(min_percentage)
+                or min_percentage <= 0.0 or min_percentage > 100.0
+                or not math.isfinite(previous_percentage)
+                or previous_percentage < min_percentage
+                or previous_percentage > 100.0):
+            raise RuntimeError("Nav2 returned invalid speed-limit bounds")
+
+        return max_speed_m_s, min_percentage, previous_percentage
+
+    def _prepare_nav_speed_limit(self, handle: TaskHandle) -> None:
+        """Validate the requested cap and provider state before any goal."""
+        max_speed_m_s, min_percentage, _ = self._nav_speed_limit_state()
+        try:
+            requested_speed_m_s = float(handle.max_speed_m_s)
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(
+                f"max_speed_m_s must be positive and finite, got "
+                f"{handle.max_speed_m_s!r}") from e
+        if not math.isfinite(requested_speed_m_s) or requested_speed_m_s <= 0.0:
+            raise RuntimeError(
+                f"max_speed_m_s must be positive and finite, got "
+                f"{handle.max_speed_m_s!r}")
+
+        requested_percentage = min(
+            100.0, requested_speed_m_s / max_speed_m_s * 100.0)
+        if max_speed_m_s * requested_percentage / 100.0 > requested_speed_m_s:
+            requested_percentage = math.nextafter(requested_percentage, 0.0)
+        if requested_percentage < min_percentage:
+            minimum_speed_m_s = max_speed_m_s * min_percentage / 100.0
+            raise RuntimeError(
+                f"max_speed_m_s={requested_speed_m_s:g} is below Nav2's "
+                f"minimum supported speed {minimum_speed_m_s:g} m/s "
+                f"({min_percentage:g}%)")
+
+        handle.nav_speed_cap_percentage = requested_percentage
+        handle.nav_configured_max_speed_m_s = max_speed_m_s
+        handle.nav_min_speed_percentage = min_percentage
+
+    def _apply_nav_speed_limit(self, handle: TaskHandle) -> None:
+        """Cap the session before submitting each goal, then restore per leg."""
+        if (handle.nav_speed_cap_percentage is None
+                or handle.nav_configured_max_speed_m_s is None
+                or handle.nav_min_speed_percentage is None):
+            raise RuntimeError("Nav2 exploration speed cap was not prepared")
+        max_speed_m_s, min_percentage, previous_percentage = (
+            self._nav_speed_limit_state())
+        requested_speed_m_s = float(handle.max_speed_m_s)
+        if (not math.isclose(max_speed_m_s,
+                             handle.nav_configured_max_speed_m_s,
+                             rel_tol=1e-9, abs_tol=1e-6)
+                or not math.isclose(min_percentage,
+                                    handle.nav_min_speed_percentage,
+                                    rel_tol=1e-9, abs_tol=1e-6)):
+            raise RuntimeError(
+                "Nav2 speed-limit configuration changed before the next goal")
+        if handle.nav_speed_cap_percentage < min_percentage:
+            raise RuntimeError(
+                "Nav2 minimum supported speed changed before the next goal")
+
+        # Keep a slower session policy in force and save its exact value for
+        # restoration when this Nav2 run reaches any terminal state.
+        requested_percentage = min(handle.nav_speed_cap_percentage,
+                                   previous_percentage)
+        handle.nav_speed_previous_percentage = previous_percentage
+        result = self._mcp_call_sync("set_speed_limit", {
+            "percentage": requested_percentage,
+            "run_id": "",
+            "persist": True,
+        })
+        if not isinstance(result, dict):
+            result = {}
+        if not result.get("accepted", False):
+            detail = str(result.get("detail", "")).strip()
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"Nav2 rejected the exploration speed cap{suffix}")
+        try:
+            effective_percentage = float(result["effective_percentage"])
+            effective_speed_m_s = float(result["effective_linear_speed_mps"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise RuntimeError(
+                "Nav2 returned incomplete state after applying the speed cap") from e
+        speed_tolerance = max(
+            self.NAV_SPEED_ABS_TOLERANCE_M_S,
+            requested_speed_m_s * self.NAV_SPEED_REL_TOLERANCE,
+            max_speed_m_s * self.NAV_SPEED_QUANTUM,
+        )
+        percentage_tolerance = 100.0 * speed_tolerance / max_speed_m_s
+        if (result.get("scope") != "session"
+                or not math.isfinite(effective_percentage)
+                or not math.isfinite(effective_speed_m_s)
+                or effective_percentage > requested_percentage + percentage_tolerance
+                or effective_speed_m_s > requested_speed_m_s + speed_tolerance):
+            raise RuntimeError(
+                "Nav2 did not safely apply the requested exploration speed cap")
+        if effective_speed_m_s > (requested_speed_m_s
+                                  + self.NAV_SPEED_ABS_TOLERANCE_M_S):
+            # The quantum tolerance above admits a provider that rounds the
+            # session percentage up; say so — for small caps the relative
+            # overshoot can be large (5% floor requested, 6% applied).
+            log.warning(
+                "Nav2 applied a quantized speed cap: requested %.4g m/s, "
+                "effective %.4g m/s", requested_speed_m_s, effective_speed_m_s)
+
+    def _restore_nav_speed_limit(self, handle: TaskHandle) -> Optional[str]:
+        """Restore and verify the exact session percentage saved for this goal."""
+        previous_percentage = handle.nav_speed_previous_percentage
+        if handle.active_nav_run_id is not None or previous_percentage is None:
+            return None
+
+        failure = "Nav2 did not confirm restoration of its prior session speed limit"
+        last_error = ""
+        last_detail = ""
+        for _ in range(2):
             try:
-                self._nav_cancel_rpc()
-            except Exception:  # noqa: BLE001 — navigation may be what failed
-                pass
-            self._terminate(handle, "error", f"{type(e).__name__}: {e}")
+                result = self._mcp_call_sync("set_speed_limit", {
+                    "percentage": previous_percentage,
+                    "run_id": "",
+                    "persist": True,
+                })
+            except Exception as e:  # noqa: BLE001 — keep retrying restoration
+                last_error = str(e)
+                continue
+            if not isinstance(result, dict):
+                result = {}
+            try:
+                effective_percentage = float(result["effective_percentage"])
+            except (KeyError, TypeError, ValueError):
+                effective_percentage = float("nan")
+            if (result.get("accepted", False)
+                    and result.get("scope") == "session"
+                    and math.isfinite(effective_percentage)
+                    and math.isclose(effective_percentage, previous_percentage,
+                                     rel_tol=1e-9,
+                                     # A quantizing provider may land one
+                                     # grid point off the saved value, just
+                                     # as it may when applying the cap.
+                                     abs_tol=max(1e-6,
+                                                 100.0 * self.NAV_SPEED_QUANTUM))):
+                handle.nav_speed_previous_percentage = None
+                return None
+            last_detail = str(result.get("detail", "")).strip()
+        # Report the outcome once, with the latest cause — not the message
+        # re-prefixed onto itself once per attempt.
+        reasons = [failure]
+        if last_error:
+            reasons.append(f"last error: {last_error}")
+        if last_detail:
+            reasons.append(f"last detail: {last_detail}")
+        return ": ".join(reasons)
 
     def _explore(self, handle: TaskHandle) -> None:
         """Explore until no frontier is worth a visit, then end the task.
@@ -647,9 +928,8 @@ class ExploreController:
 
     def _terminate(self, handle: TaskHandle, state: str, detail: str) -> None:
         with self._lock:
-            handle.state = state
-            handle.detail = detail
-        log.info("[%s] task %s: %s", handle.task_id, state, detail)
+            handle.terminal_state = state
+            handle.terminal_detail = detail
 
     def _wait_for_map(self, timeout_s: float) -> Any:
         deadline = time.time() + timeout_s
@@ -785,8 +1065,17 @@ class ExploreController:
         MCP handler threads, each with its own event loop, and every
         call already opens its own MCP session."""
         from fastmcp import Client
-        # All three endpoints typically share the same base URL.
-        async with Client(self._nav_endpoints["navigate"]) as c:
+        endpoint_key = {
+            "navigate": "navigate",
+            "status": "status",
+            "cancel": "cancel",
+            "get_speed_limit": "get_speed_limit",
+            "set_speed_limit": "set_speed_limit",
+        }.get(tool, "navigate")
+        endpoint = self._nav_endpoints[endpoint_key]
+        if not endpoint:
+            return {}
+        async with Client(endpoint) as c:
             result = await c.call_tool(tool, args)
             # FastMCP returns a list of TextContent; the tool returned
             # JSON-serialised dict in its sole entry.
@@ -810,50 +1099,150 @@ class ExploreController:
                                  yaw: Optional[float],
                                  timeout_s: float,
                                  cancel_evt: TaskHandle) -> Tuple[bool, str]:
-        """Send a goal via the nav MCP `navigate` tool, then poll the
-        sibling `status` tool until terminal or timeout."""
-        # Navigate.srv carries a PoseStamped (`goal`) — encode xy in
-        # position and yaw as a unit quaternion in orientation. The nav
-        # service reads the identity quaternion (yaw=None) as yaw 0, not
-        # as "any heading", so callers that care must pass one.
-        if yaw is not None:
-            qz, qw = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
-        else:
-            qz, qw = 0.0, 1.0
-        goal_pose = {
-            "header": {"frame_id": "map",
-                       "stamp": {"sec": 0, "nanosec": 0}},
-            "pose": {
-                "position": {"x": float(x), "y": float(y), "z": 0.0},
-                "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw},
-            },
-        }
-        resp = self._mcp_call_sync("navigate", {"goal": goal_pose})
-        if not resp.get("accepted", False):
-            return False, f"goal rejected: {resp.get('detail', '')}"
-        run_id = resp.get("run_id", "")
-
-        # Poll status. Empty run_id is allowed: navigation falls back to the
-        # most recent run.
-        deadline = time.time() + timeout_s
-        while time.time() < deadline:
+        try:
+            self._apply_nav_speed_limit(cancel_evt)
             if cancel_evt.cancel_requested:
-                self._nav_cancel_rpc(run_id=run_id)
-                return False, "canceled during nav"
-            if self._goal_blocked(x, y):
-                # The goal was chosen before the camera saw what is there
-                # (a table top the lidar's map lacks). Driving on puts the
-                # robot against it; give the leg up and choose again.
-                self._nav_cancel_rpc(run_id=run_id)
-                return False, "goal now inside an obstacle in the costmap"
-            sresp = self._mcp_call_sync("status", {"run_id": run_id})
-            if sresp:
-                state = str(sresp.get("state", "")).upper()
-                if state in ("SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"):
+                return False, "canceled before nav submission"
+            # Navigate.srv carries a PoseStamped (`goal`). Encode xy in
+            # position and yaw as a unit quaternion. An identity quaternion
+            # means yaw 0 rather than "any heading".
+            if yaw is not None:
+                qz, qw = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+            else:
+                qz, qw = 0.0, 1.0
+            goal_pose = {
+                "header": {"frame_id": "map",
+                           "stamp": {"sec": 0, "nanosec": 0}},
+                "pose": {
+                    "position": {"x": float(x), "y": float(y), "z": 0.0},
+                    "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw},
+                },
+            }
+            resp = self._mcp_call_sync("navigate", {"goal": goal_pose})
+            if not isinstance(resp, dict):
+                resp = {}
+            accepted = resp.get("accepted")
+            if accepted is False:
+                return False, f"goal rejected: {resp.get('detail', '')}"
+            raw_run_id = resp.get("run_id")
+            run_id = (raw_run_id if isinstance(raw_run_id, str)
+                      and raw_run_id.strip() else "")
+            with self._lock:
+                cancel_evt.active_nav_run_id = run_id
+            if accepted is not True and not run_id:
+                raise _NavRunUnaddressableError(
+                    "Nav2's navigate result did not confirm acceptance or return "
+                    "a usable run_id; the goal may be active, so the "
+                    "exploration speed cap is retained")
+            if accepted is not True:
+                raise RuntimeError(
+                    "Nav2's navigate result did not confirm acceptance; "
+                    "checking the returned run_id before restoring speed")
+            if not run_id:
+                raise _NavRunUnaddressableError(
+                    "Nav2 accepted the goal without a non-empty run_id; "
+                    "its empty-ID fallback could address another caller's run, "
+                    "so the exploration speed cap is retained")
+
+            deadline = time.time() + timeout_s
+            while time.time() < deadline:
+                if cancel_evt.cancel_requested:
+                    terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
+                    return False, f"canceled during nav (Nav2 terminal: {terminal})"
+                try:
+                    blocked = self._goal_blocked(x, y)
+                except Exception as error:  # noqa: BLE001
+                    try:
+                        self._cancel_nav_run_and_wait(run_id, cancel_evt)
+                    except _NavRunStillActiveError as cancel_error:
+                        raise _NavRunStillActiveError(
+                            f"navigation check failed ({error}); {cancel_error}") from error
+                    raise
+                if blocked:
+                    # The goal was chosen before the camera saw what is there
+                    # (a table top the lidar's map lacks). Driving on puts the
+                    # robot against it; give the leg up and choose again.
+                    terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
+                    return False, ("goal now inside an obstacle in the costmap "
+                                   f"(Nav2 terminal: {terminal})")
+                state = self._nav_terminal_state(run_id)
+                if state:
+                    self._mark_nav_run_terminal(cancel_evt)
                     return state == "SUCCEEDED", f"nav terminal: {state}"
-            time.sleep(self.NAV_POLL_PERIOD_S)
-        self._nav_cancel_rpc(run_id=run_id)
-        return False, "leg timeout"
+                time.sleep(self.NAV_POLL_PERIOD_S)
+            terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
+            return False, f"leg timeout (Nav2 terminal: {terminal})"
+        finally:
+            if cancel_evt.active_nav_run_id is None:
+                restore_error = self._restore_nav_speed_limit(cancel_evt)
+                if restore_error:
+                    raise RuntimeError(restore_error)
+
+    def _nav_terminal_state(self, run_id: str) -> Optional[str]:
+        response = self._mcp_call_sync("status", {"run_id": run_id})
+        # An empty result means the call failed or did not decode; anything
+        # else is a status answer. `known` is not part of the navigation
+        # status contract, so a provider that omits it still gets its state
+        # read — only a stateless response counts as unknown.
+        if not isinstance(response, dict) or not response:
+            return None
+        state = str(response.get("state", "")).upper()
+        if state in ("SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"):
+            return state
+        if response.get("known") is False:
+            # The provider no longer has a record of this run, so it cannot
+            # be executing it. Whether it reached the goal is unknowable;
+            # what matters here is that the run ended.
+            return "UNTRACKED"
+        return None
+
+    def _mark_nav_run_terminal(self, handle: TaskHandle) -> None:
+        with self._lock:
+            handle.active_nav_run_id = None
+
+    def _cancel_nav_run_and_wait(self, run_id: str,
+                                 handle: TaskHandle) -> str:
+        """Restore only after the provider confirms the run is terminal."""
+        if not run_id:
+            raise _NavRunUnaddressableError(
+                "cannot safely cancel or query Nav2 with an empty run_id; "
+                "the latest-run fallback could target another caller")
+        terminal = self._nav_terminal_state(run_id)
+        if terminal:
+            self._mark_nav_run_terminal(handle)
+            return terminal
+
+        response = self._mcp_call_sync("cancel", {"run_id": run_id})
+        if not isinstance(response, dict):
+            response = {}
+        if not response.get("accepted", False):
+            detail = str(response.get("detail", "")).strip()
+            # Some providers prune a run's record as soon as it ends, then
+            # reject the cancel of that already-finished run. Re-check
+            # before declaring the run still active; UNTRACKED comes back
+            # from the status check itself.
+            terminal = self._nav_terminal_state(run_id)
+            if terminal:
+                self._mark_nav_run_terminal(handle)
+                return terminal
+            suffix = f": {detail}" if detail else ""
+            raise _NavRunStillActiveError(
+                f"Nav2 did not accept cancellation for run {run_id!r}{suffix}; "
+                "the run may still be active and the exploration speed cap is retained")
+
+        deadline = time.monotonic() + self.NAV_CANCEL_WAIT_S
+        while time.monotonic() < deadline:
+            terminal = self._nav_terminal_state(run_id)
+            if terminal:
+                self._mark_nav_run_terminal(handle)
+                return terminal
+            remaining = deadline - time.monotonic()
+            if remaining > 0.0:
+                time.sleep(min(self.NAV_POLL_PERIOD_S, remaining))
+
+        raise _NavRunStillActiveError(
+            f"Nav2 run {run_id!r} remained active or unconfirmed after "
+            f"{self.NAV_CANCEL_WAIT_S:g}s; the exploration speed cap is retained")
 
     def _goal_blocked(self, x: float, y: float) -> bool:
         """Whether the costmap now has a lethal cell within the robot's
@@ -866,10 +1255,6 @@ class ExploreController:
             return False
         gv = self._with_costmap(GridView.from_msg(latest), latest)
         return not is_target_safe(gv, x, y, safe_radius_m=self.robot_radius_m)
-
-    def _nav_cancel_rpc(self, run_id: str = "") -> None:
-        self._mcp_call_sync("cancel", {"run_id": run_id})
-
 
 # ── Helpers ───────────────────────────────────────────────────────────
 # A hung nav or Scene server must not hang the task: without a bound the
