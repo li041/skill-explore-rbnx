@@ -128,6 +128,7 @@ class ExploreController:
     # Navigation legs
     NAV_POLL_PERIOD_S = 1.0
     NAV_CANCEL_WAIT_S = 10.0
+    NAV_SHUTDOWN_CANCEL_S = 2.0
     NAV_SPEED_ABS_TOLERANCE_M_S = 1e-9
     NAV_SPEED_REL_TOLERANCE = 1e-8
     # Providers commonly quantize the session percentage (37.5% -> 38%),
@@ -258,7 +259,8 @@ class ExploreController:
             # stops, and leave the session limit to an interactive cancel().
             # _mcp_call_sync never raises; it logs its own failures.
             self._mcp_call_sync("cancel",
-                                {"run_id": self._task.active_nav_run_id})
+                                {"run_id": self._task.active_nav_run_id},
+                                timeout_s=self.NAV_SHUTDOWN_CANCEL_S)
         self._stop_evt.set()
         if self._spin_thread:
             self._spin_thread.join(timeout=3.0)
@@ -422,7 +424,9 @@ class ExploreController:
                 # recover that run here — the task thread that would have
                 # is gone.
                 run_to_cancel = t.active_nav_run_id or None
-                if run_to_cancel is None:
+                restore_pending = (t.active_nav_run_id is None
+                                   and t.nav_speed_previous_percentage is not None)
+                if run_to_cancel is None and not restore_pending:
                     return True, (
                         f"task already in terminal state {t.state} (no-op)")
                 leftover = True
@@ -433,6 +437,14 @@ class ExploreController:
                 t.detail = "cancel requested"
                 run_to_cancel = t.active_nav_run_id or None
                 message = f"cancel requested for {t.task_id}"
+        if t.state != "exploring" and run_to_cancel is None:
+            # The run already ended but restoring the session limit failed
+            # earlier; retry it so start() is not blocked for good.
+            restore_error = self._restore_nav_speed_limit(t)
+            if restore_error:
+                return False, f"task already in terminal state {t.state}; {restore_error}"
+            return True, (f"task already in terminal state {t.state}; "
+                          "session speed limit restored")
         if leftover:
             # See the run through to a terminal state, then give the
             # session the speed limit this task had been holding — the
@@ -444,7 +456,7 @@ class ExploreController:
             message += f" (Nav2 terminal: {terminal})"
             restore_error = self._restore_nav_speed_limit(t)
             if restore_error:
-                return True, f"{message}; {restore_error}"
+                return False, f"{message}; {restore_error}"
             return True, f"{message}; session speed limit restored"
         # Best-effort: tell nav to drop the goal it is actually driving so
         # the robot stops now rather than at the task thread's next poll.
@@ -1088,9 +1100,11 @@ class ExploreController:
             except Exception:
                 return {"raw": txt}
 
-    def _mcp_call_sync(self, tool: str, args: dict) -> dict:
+    def _mcp_call_sync(self, tool: str, args: dict, *,
+                       timeout_s: float = None) -> dict:
         try:
-            return _run_coroutine_sync(lambda: self._mcp_call(tool, args))
+            return _run_coroutine_sync(lambda: self._mcp_call(tool, args),
+                                       timeout_s)
         except Exception as e:  # noqa: BLE001
             log.warning("mcp call %s failed: %s", tool, e)
             return {}
@@ -1178,8 +1192,10 @@ class ExploreController:
                 if restore_error:
                     raise RuntimeError(restore_error)
 
-    def _nav_terminal_state(self, run_id: str) -> Optional[str]:
-        response = self._mcp_call_sync("status", {"run_id": run_id})
+    def _nav_terminal_state(self, run_id: str, *,
+                            timeout_s: float = None) -> Optional[str]:
+        response = self._mcp_call_sync("status", {"run_id": run_id},
+                                       timeout_s=timeout_s)
         # An empty result means the call failed or did not decode; anything
         # else is a status answer. `known` is not part of the navigation
         # status contract, so a provider that omits it still gets its state
@@ -1207,12 +1223,19 @@ class ExploreController:
             raise _NavRunUnaddressableError(
                 "cannot safely cancel or query Nav2 with an empty run_id; "
                 "the latest-run fallback could target another caller")
-        terminal = self._nav_terminal_state(run_id)
+        # One deadline bounds every call below, not just the polling loop.
+        deadline = time.monotonic() + self.NAV_CANCEL_WAIT_S
+
+        def remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        terminal = self._nav_terminal_state(run_id, timeout_s=remaining())
         if terminal:
             self._mark_nav_run_terminal(handle)
             return terminal
 
-        response = self._mcp_call_sync("cancel", {"run_id": run_id})
+        response = self._mcp_call_sync("cancel", {"run_id": run_id},
+                                       timeout_s=remaining())
         if not isinstance(response, dict):
             response = {}
         if not response.get("accepted", False):
@@ -1221,7 +1244,7 @@ class ExploreController:
             # reject the cancel of that already-finished run. Re-check
             # before declaring the run still active; UNTRACKED comes back
             # from the status check itself.
-            terminal = self._nav_terminal_state(run_id)
+            terminal = self._nav_terminal_state(run_id, timeout_s=remaining())
             if terminal:
                 self._mark_nav_run_terminal(handle)
                 return terminal
@@ -1230,15 +1253,13 @@ class ExploreController:
                 f"Nav2 did not accept cancellation for run {run_id!r}{suffix}; "
                 "the run may still be active and the exploration speed cap is retained")
 
-        deadline = time.monotonic() + self.NAV_CANCEL_WAIT_S
-        while time.monotonic() < deadline:
-            terminal = self._nav_terminal_state(run_id)
+        while remaining() > 0.0:
+            terminal = self._nav_terminal_state(run_id, timeout_s=remaining())
             if terminal:
                 self._mark_nav_run_terminal(handle)
                 return terminal
-            remaining = deadline - time.monotonic()
-            if remaining > 0.0:
-                time.sleep(min(self.NAV_POLL_PERIOD_S, remaining))
+            if remaining() > 0.0:
+                time.sleep(min(self.NAV_POLL_PERIOD_S, remaining()))
 
         raise _NavRunStillActiveError(
             f"Nav2 run {run_id!r} remained active or unconfirmed after "
@@ -1263,36 +1284,35 @@ class ExploreController:
 MCP_CALL_TIMEOUT_S = 10.0
 
 
-def _run_coroutine_sync(make_coro) -> Any:
+def _run_coroutine_sync(make_coro, timeout_s: float = None) -> Any:
     """Run the coroutine returned by make_coro() to completion, or raise
-    TimeoutError after MCP_CALL_TIMEOUT_S.
+    TimeoutError after timeout_s (default MCP_CALL_TIMEOUT_S).
 
-    asyncio.run() refuses to start inside a running event loop, which
-    is where the MCP cancel handler calls cancel() from. In that case
-    run it on a short-lived thread with its own loop instead."""
+    The coroutine runs on a short-lived thread with its own loop: the MCP
+    cancel handler calls cancel() from inside a running loop, where
+    asyncio.run() refuses to start, and a call that ignores cancellation
+    must not hold the caller past its deadline."""
     import asyncio
 
-    def bounded():
-        return asyncio.wait_for(make_coro(), MCP_CALL_TIMEOUT_S)
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(bounded())
+    if timeout_s is None:
+        timeout_s = MCP_CALL_TIMEOUT_S
+    if timeout_s <= 0.0:
+        raise TimeoutError("mcp call deadline already passed")
 
     result: dict = {}
 
     def runner() -> None:
         try:
-            result["value"] = asyncio.run(bounded())
+            result["value"] = asyncio.run(
+                asyncio.wait_for(make_coro(), timeout_s))
         except BaseException as e:  # noqa: BLE001
             result["error"] = e
 
     t = threading.Thread(target=runner, name="explore-mcp-call", daemon=True)
     t.start()
-    t.join(MCP_CALL_TIMEOUT_S + 1.0)
+    t.join(timeout_s)
     if t.is_alive():
-        raise TimeoutError(f"mcp call did not finish in {MCP_CALL_TIMEOUT_S}s")
+        raise TimeoutError(f"mcp call did not finish in {timeout_s:g}s")
     if "error" in result:
         raise result["error"]
     return result.get("value")

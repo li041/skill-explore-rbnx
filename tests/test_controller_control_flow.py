@@ -45,7 +45,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.controller._latest_pose_xyyaw = (1.0, 2.0, 0.0)
         self.controller._latest_map = object()
 
-    def _speed_rpc(self, tool, args):
+    def _speed_rpc(self, tool, args, **_):
         if tool == "get_speed_limit":
             self.speed_events.append((tool, dict(self.speed_state)))
             return dict(self.speed_state)
@@ -107,7 +107,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         cancel_requested = False
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal cancel_requested
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
@@ -140,7 +140,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         status_count = 0
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal status_count
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
@@ -182,7 +182,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_explicit_navigation_rejection_restores_the_prior_speed_limit(self) -> None:
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
                 return self._speed_rpc(tool, args)
@@ -362,6 +362,44 @@ class ExploreControlFlowTest(unittest.TestCase):
             self.assertEqual(asyncio.run(handler()), {})
         self.assertLess(time.time() - started, 5.0)
 
+    def test_a_call_that_ignores_cancellation_is_abandoned_at_its_timeout(self) -> None:
+        async def stubborn(tool, args):
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                await asyncio.sleep(2)
+
+        del self.controller._mcp_call_sync
+        self.controller._mcp_call = stubborn
+        started = time.monotonic()
+        self.assertEqual(
+            self.controller._mcp_call_sync("status", {}, timeout_s=0.05), {})
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_cancel_wait_deadline_bounds_every_call(self) -> None:
+        self.controller.NAV_CANCEL_WAIT_S = 0.3
+        self.controller.NAV_POLL_PERIOD_S = 0.01
+        budgets = []
+
+        def rpc(tool, args, timeout_s=None):
+            budgets.append((tool, timeout_s))
+            if tool == "cancel":
+                return {"accepted": True}
+            if tool == "status":
+                time.sleep(min(timeout_s, 0.1))
+                return {"state": "RUNNING"}
+            return {}
+
+        self.controller._mcp_call_sync = rpc
+        started = time.monotonic()
+        with self.assertRaisesRegex(Exception, "remained active or unconfirmed"):
+            self.controller._cancel_nav_run_and_wait("run-slow", self._handle())
+        self.assertLess(time.monotonic() - started, 0.6)
+        self.assertEqual(budgets[0][0], "status")
+        self.assertEqual(budgets[1][0], "cancel")
+        self.assertTrue(all(b is not None and b <= 0.3 for _, b in budgets))
+        self.assertLess(budgets[-1][1], budgets[0][1])
+
     def test_mcp_call_works_inside_a_running_event_loop(self) -> None:
         async def fake_call(tool, args):
             return {"tool": tool, "args": args}
@@ -378,7 +416,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_speed_cap_is_set_before_navigate_and_restored_after_success(self) -> None:
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "navigate":
                 calls[-1] = (
@@ -418,7 +456,7 @@ class ExploreControlFlowTest(unittest.TestCase):
                 self.speed_state["effective_percentage"] = 75.0
                 calls = []
 
-                def rpc(tool, args):
+                def rpc(tool, args, **_):
                     calls.append((tool, args))
                     if tool == "navigate":
                         return {"accepted": True, "run_id": "run-speed"}
@@ -444,7 +482,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         status_count = 0
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal status_count
             calls.append((tool, args))
             if tool == "navigate":
@@ -480,7 +518,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         cancel_requested = False
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal cancel_requested
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
@@ -535,7 +573,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.speed_state["effective_linear_speed_mps"] = 0.208
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "navigate":
                 calls[-1] = (tool, self.speed_state["effective_linear_speed_mps"])
@@ -574,7 +612,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.controller.NAV_CANCEL_WAIT_S = 0.003
         self.controller.NAV_POLL_PERIOD_S = 0.001
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
                 return self._speed_rpc(tool, args)
@@ -619,7 +657,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_accepted_goal_without_run_id_fails_without_latest_fallback(self) -> None:
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
                 return self._speed_rpc(tool, args)
@@ -651,7 +689,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_unknown_navigate_result_fails_closed_and_retains_speed_cap(self) -> None:
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
                 return self._speed_rpc(tool, args)
@@ -680,7 +718,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         cancel_requested = False
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal cancel_requested
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
@@ -717,7 +755,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_failed_speed_restore_blocks_starting_another_exploration(self) -> None:
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "get_speed_limit":
                 return self._speed_rpc(tool, args)
@@ -750,10 +788,24 @@ class ExploreControlFlowTest(unittest.TestCase):
             self.controller.start(
                 area_hint="", timeout_s=60.0, max_speed_m_s=0.1)
 
+        # While the provider still refuses, cancel() reports the failure.
+        ok, message = self.controller.cancel(None)
+        self.assertFalse(ok)
+        self.assertIn("did not confirm restoration", message)
+        self.assertEqual(handle.nav_speed_previous_percentage, 75.0)
+
+        # Once it recovers, cancel() retries the restore and unblocks start().
+        self.controller._mcp_call_sync = self._speed_rpc
+        ok, message = self.controller.cancel(None)
+        self.assertTrue(ok)
+        self.assertIn("session speed limit restored", message)
+        self.assertIsNone(handle.nav_speed_previous_percentage)
+        self.assertEqual(self.speed_state["effective_percentage"], 75.0)
+
     def test_cancel_cancels_the_tracked_nav_run_immediately(self) -> None:
         calls = []
         self.controller._mcp_call_sync = (
-            lambda tool, args: calls.append((tool, args)) or {})
+            lambda tool, args, **_: calls.append((tool, args)) or {})
         handle = self._handle()
         handle.active_nav_run_id = "run-live"
         self.controller._task = handle
@@ -768,7 +820,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         status_count = 0
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal status_count
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
@@ -803,7 +855,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.controller.NAV_CANCEL_WAIT_S = 0.003
         self.controller.NAV_POLL_PERIOD_S = 0.001
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
                 return self._speed_rpc(tool, args)
@@ -835,7 +887,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_cancel_of_a_finished_task_without_a_run_is_a_noop(self) -> None:
         calls = []
         self.controller._mcp_call_sync = (
-            lambda tool, args: calls.append((tool, args)) or {})
+            lambda tool, args, **_: calls.append((tool, args)) or {})
         handle = self._handle()
         handle.state = "done"
         self.controller._task = handle
@@ -848,21 +900,26 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_stop_runtime_cancels_a_leftover_nav_run(self) -> None:
         calls = []
         self.controller._mcp_call_sync = (
-            lambda tool, args: calls.append((tool, args)) or {})
+            lambda tool, args, **_: calls.append((tool, args)) or {})
         handle = self._handle()
         handle.state = "error"
         handle.active_nav_run_id = "run-shutdown"
         self.controller._task = handle
+        budgets = []
+        self.controller._mcp_call_sync = (
+            lambda tool, args, timeout_s=None: calls.append((tool, args))
+            or budgets.append(timeout_s) or {})
         self.controller.stop_runtime()
 
         self.assertIn(("cancel", {"run_id": "run-shutdown"}), calls)
+        self.assertEqual(budgets, [self.controller.NAV_SHUTDOWN_CANCEL_S])
 
     def test_status_without_known_field_still_confirms_the_run(self) -> None:
         """`known` is explore's own status field; navigation providers
         need not send it, and a stateful answer must still count."""
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "navigate":
                 return {"accepted": True, "run_id": "run-noknown"}
@@ -884,7 +941,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_quantized_session_limit_within_one_point_is_accepted(self) -> None:
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "navigate":
                 calls[-1] = (tool, self.speed_state["effective_linear_speed_mps"])
@@ -921,7 +978,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         status_count = 0
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal status_count
             calls.append((tool, args))
             if tool in ("get_speed_limit", "set_speed_limit"):
@@ -952,7 +1009,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_restore_failure_reports_each_cause_once(self) -> None:
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "get_speed_limit":
                 return self._speed_rpc(tool, args)
@@ -983,7 +1040,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         pretending the run might still be going."""
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "navigate":
                 return {"accepted": True, "run_id": "run-pruned-ok"}
@@ -1012,7 +1069,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         status_count = 0
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal status_count
             calls.append((tool, args))
             if tool == "navigate":
@@ -1048,7 +1105,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.speed_state["effective_linear_speed_mps"] = 0.15
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "navigate":
                 return {"accepted": True, "run_id": "run-restore-q"}
@@ -1092,7 +1149,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         small request the relative overshoot is real speed."""
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "navigate":
                 calls[-1] = (tool, self.speed_state["effective_linear_speed_mps"])
@@ -1165,7 +1222,7 @@ class ExploreControlFlowTest(unittest.TestCase):
         calls = []
         rejected_once = False
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             nonlocal rejected_once
             calls.append((tool, args))
             if tool == "navigate":
@@ -1190,7 +1247,7 @@ class ExploreControlFlowTest(unittest.TestCase):
     def test_session_limit_that_would_exceed_cap_is_rejected_before_navigate(self) -> None:
         calls = []
 
-        def rpc(tool, args):
+        def rpc(tool, args, **_):
             calls.append((tool, args))
             if tool == "navigate":
                 return {"accepted": True, "run_id": "unexpected"}
