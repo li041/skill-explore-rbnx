@@ -24,7 +24,7 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from .frontier import (DEFAULT_PREFERRED_CLEARANCE_M, OCC_THRESH,
-                       FrontierCluster, GridView, anchor_cell,
+                       FrontierCluster, GridView, anchor_cell, _dilate,
                        cluster_frontiers, find_frontier_cells, in_keepout,
                        pick_target)
 
@@ -47,18 +47,6 @@ _MIN_GOAL_DISTANCE_M = 0.8
 # Room a goal needs beyond the robot's radius, so nav2 can still turn and
 # back out there; a small room is looked into from its doorway.
 GOAL_ROOM_MARGIN_M = 0.2
-
-
-def _dilate(mask: np.ndarray, r: int) -> np.ndarray:
-    out = mask.copy()
-    h, w = mask.shape
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            if dx * dx + dy * dy > r * r or (dx == 0 and dy == 0):
-                continue
-            out[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)] |= \
-                mask[max(0, -dy):h + min(0, -dy), max(0, -dx):w + min(0, -dx)]
-    return out
 
 
 class _Reach:
@@ -337,6 +325,9 @@ def pick(strategy: str, gv: GridView, robot_xy: Tuple[float, float], *,
     if strategy == "frontier_greedy":
         if close:
             frontier_kwargs["standoff_m"] = _CLOSE_STANDOFF_M
+            # A close look drives to the frontier to see past it; a roomy
+            # cell a neighbourhood away would defeat that.
+            frontier_kwargs["neighborhood_m"] = None
         return pick_target(gv, robot_xy, min_size=min_size,
                            max_distance_m=max_distance_m,
                            visited_cells=visited_cells, blocked_xy=blocked_xy,

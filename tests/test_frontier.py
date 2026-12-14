@@ -6,9 +6,10 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from explore_skill.frontier import (DEFAULT_CLEARANCE_M, GridView,
-                                    ROBOT_RADIUS_M, approach_point,
-                                    clearance_at, fill_traversed,
+from explore_skill.frontier import (DEFAULT_CLEARANCE_M, MIN_GOAL_CLEARANCE_M,
+                                    GridView, ROBOT_RADIUS_M, approach_point,
+                                    clearance_at, clearance_goal,
+                                    cluster_frontiers, fill_traversed,
                                     find_frontier_cells, is_target_safe,
                                     overlay_lethal, pick_target)
 
@@ -248,3 +249,43 @@ def test_approach_just_below_map_origin_is_outside():
     gv = _grid([[FREE] * 20 for _ in range(20)])
     assert approach_point(gv, (-.02, .5), (-.01, .5), standoff_m=.45,
                           clearance_m=DEFAULT_CLEARANCE_M) is None
+
+
+# Neighbourhood goals (the hand coverage driver's clearance search)
+
+def test_the_neighbourhood_goal_keeps_clear_of_unknown():
+    """The gate charges for unknown as well as occupied: the goal lands
+    0.40 m inside known free space, where the line goal stops a chassis
+    short of the frontier with unknown starting a cell away."""
+    gv = _half_unknown()
+    cluster = cluster_frontiers(find_frontier_cells(gv), min_size=1)[0]
+    goal = clearance_goal(gv, cluster, (0.2, 1.0))
+    assert goal is not None
+    cx, cy = gv.world_to_cell(*goal)
+    r = int(round(MIN_GOAL_CLEARANCE_M / gv.resolution))
+    yy, xx = np.ogrid[-r:r + 1, -r:r + 1]
+    patch = gv.data[cy - r:cy + r + 1, cx - r:cx + r + 1]
+    assert (patch[(yy * yy + xx * xx) <= r * r] == FREE).all()
+
+
+def test_no_roomy_cell_falls_back_to_the_line_goal():
+    # Free strip 6 cells wide, unknown both past its edge: nothing in the
+    # neighbourhood clears 0.40 m, and pick_target still serves the
+    # frontier from the line search.
+    rows = [[FREE] * 6 + [UNKNOWN] * 30 for _ in range(40)]
+    target = pick_target(_grid(rows), robot_xy=(0.2, 1.0))
+    assert target is not None
+    assert target.drive_to is not None
+
+
+def test_a_goal_too_close_to_the_robot_is_not_chosen():
+    """v3's MIN_GOAL_DIST: every roomy cell in this 0.8 m room is within
+    0.6 m of the robot — going there is no progress, and the stuck watch
+    would only cancel the leg. The neighbourhood search refuses, and the
+    line goal serves the frontier instead."""
+    rows = ([[FREE] * 16 + [UNKNOWN] * 8 for _ in range(16)]
+            + [[UNKNOWN] * 24 for _ in range(8)])
+    gv = _grid(rows)
+    cluster = cluster_frontiers(find_frontier_cells(gv), min_size=1)[0]
+    assert clearance_goal(gv, cluster, (0.4, 0.4)) is None
+    assert pick_target(gv, robot_xy=(0.4, 0.4)) is not None

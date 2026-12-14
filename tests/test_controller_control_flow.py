@@ -248,7 +248,12 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertIn("1 unreachable, 1 still there after a visit",
                       handle.detail)
 
-    def test_consecutive_nav_failures_end_the_task(self) -> None:
+    def test_nav_failures_do_not_end_the_task(self) -> None:
+        """Every leg failing is not a reason to give up: each failure only
+        blacklists its frontier. The old 5-legs-in-a-row circuit breaker
+        abandoned reachable area whenever one degraded patch of the map
+        produced a burst of rejections; only no frontier left, a map that
+        stops growing, or the deadline ends the task."""
         legs = []
 
         def nav(x, y, *, yaw, timeout_s, cancel_evt):
@@ -259,12 +264,44 @@ class ExploreControlFlowTest(unittest.TestCase):
                 legs.append((x, y))
             return False, "nav terminal: FAILED"
 
-        handle = self._run_with_nav(nav)
+        handle = self._run_with_nav(nav, timeout_s=2.0)
 
-        self.assertEqual(len(legs),
-                         self.controller.MAX_CONSECUTIVE_NAV_FAILURES)
-        self.assertEqual(handle.state, "error")
-        self.assertIn("nav legs failed in a row", handle.detail)
+        # Well past the old breaker's 5, and the deadline ended the task,
+        # not the failure count.
+        self.assertGreater(len(legs), 5)
+        self.assertEqual(handle.state, "timeout")
+        self.assertNotIn("in a row", handle.detail)
+
+    def test_a_stuck_leg_is_canceled_before_its_timeout(self) -> None:
+        """The hand driver's stuck watch: a leg that gains 0.15 m in 20 s
+        is canceled, so nav2's in-place recovery cycling cannot burn the
+        leg's whole timeout smearing the map."""
+        calls = []
+
+        def rpc(tool, args, **kwargs):
+            calls.append((tool, args))
+            if tool == "navigate":
+                return {"accepted": True, "run_id": "run-9"}
+            if tool == "status":
+                canceled = any(t == "cancel" for t, _ in calls)
+                return {"state": "CANCELED" if canceled else "RUNNING"}
+            return {"accepted": True}
+
+        self.controller._mcp_call_sync = rpc
+        self.controller.NAV_POLL_PERIOD_S = 0.001
+        with patch.object(ExploreController, "STUCK_WINDOW_S", 0.02), \
+             patch.object(ExploreController, "_apply_nav_speed_limit",
+                          lambda self, handle: None), \
+             patch.object(ExploreController, "_restore_nav_speed_limit",
+                          lambda self, handle: None):
+            ok, detail = self.controller._nav_navigate_blocking(
+                1.0, 2.0, yaw=None, timeout_s=1.0,
+                cancel_evt=self._handle(),
+            )
+
+        self.assertFalse(ok)
+        self.assertIn("stuck", detail)
+        self.assertIn(("cancel", {"run_id": "run-9"}), calls)
 
     def test_a_frontier_still_there_after_a_visit_is_not_revisited(self) -> None:
         """Navigation succeeds but the map never changes (glass, or open

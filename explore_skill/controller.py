@@ -115,14 +115,18 @@ class ExploreController:
     # these cells count as free so the robot is not ringed by frontiers.
     BLIND_RADIUS_M = 0.6
     # Goal clearance and standoff; None takes the robot radius and
-    # frontier.DEFAULT_STANDOFF_M.
-    TARGET_CLEARANCE_M = None
+    # frontier.DEFAULT_STANDOFF_M. The 0.40 m is the hand coverage
+    # driver's gate — nav2's chassis radius 0.30 plus margin. Goals
+    # clearing less sat inside nav2's inflation halo (the costmap runs
+    # with track_unknown_space, so unknown counts as wall there too) and
+    # DWB rejected them with "No valid trajectories", each rejection
+    # costing spin/backup recoveries that smear the slam submaps.
+    TARGET_CLEARANCE_M = 0.40
     TARGET_STANDOFF_M = None
 
     # When a task ends
     NO_PROGRESS_TIMEOUT_S = 180.0         # map not grown this long: stop
     PROGRESS_AREA_DELTA_M2 = 1.0          # growth that counts as progress
-    MAX_CONSECUTIVE_NAV_FAILURES = 5
     MAX_EMPTY_SWEEPS = 2                  # in-place turns in a row with no goal
 
     # Navigation legs
@@ -138,6 +142,12 @@ class ExploreController:
     NAV_GOAL_TIMEOUT_S = 60.0             # minimum per leg
     LEG_TIMEOUT_PER_M_S = 7.0             # per metre of path, above the minimum
     LOOP_QUIET_PERIOD_S = 2.0             # pause between legs
+    # A leg that gains less than this over the window is not going
+    # anywhere: nav2 is cycling its spin/backup recoveries in place, and
+    # each pass smears the slam submaps. From the hand coverage driver
+    # (STUCK_S 20, 0.15 m), which blacklisted the goal and moved on.
+    STUCK_TRAVEL_M = 0.15
+    STUCK_WINDOW_S = 20.0
 
     # Scene objects as keep-out circles
     KEEPOUT_TTL_S = 10.0                  # reuse a snapshot this long
@@ -713,8 +723,8 @@ class ExploreController:
 
         Each round observes the map, chooses the next step and drives there.
         The task ends in `_interrupted` (cancel, timeout), `_next_step`
-        (done, stalled, nothing reachable) or `_drive` (navigation keeps
-        failing)."""
+        (done, stalled, nothing reachable) or `_drive` (leg timeout,
+        cancel)."""
         from .frontier import GridView, mapped_free_area_m2
         log.info("[%s] exploration task starting", handle.task_id)
         first = self._wait_for_map(timeout_s=15.0)
@@ -926,14 +936,18 @@ class ExploreController:
             handle.consecutive_nav_failures = 0
             handle.reached_targets.append((fx, fy))
         else:
-            # Not fatal: remember the frontier so it is not chosen again.
+            # Not fatal: the goal's frontier goes on the blacklist so it
+            # is not chosen again, and the next cluster is tried. A run
+            # of failures is no reason to end the task — the hand driver
+            # showed that giving up after 5 legs in a row abandons
+            # reachable area whenever one degraded patch of the map
+            # produces a burst of rejections. The task still ends when
+            # every frontier has been tried, the map stops growing, or
+            # the deadline passes (_next_step, _interrupted).
             handle.failed_targets.append((fx, fy))
             handle.consecutive_nav_failures += 1
             log.warning("[%s] nav leg failed: %s (%d in a row)",
                         handle.task_id, msg, handle.consecutive_nav_failures)
-            if handle.consecutive_nav_failures >= self.MAX_CONSECUTIVE_NAV_FAILURES:
-                return ("error", f"{handle.consecutive_nav_failures} nav legs "
-                                 f"failed in a row; last: {msg}")
             handle.detail = f"nav leg failed ({msg}); trying next frontier"
         time.sleep(self.LOOP_QUIET_PERIOD_S)
         return None
@@ -1158,6 +1172,15 @@ class ExploreController:
                     "its empty-ID fallback could address another caller's run, "
                     "so the exploration speed cap is retained")
 
+            # Stuck watch, from the hand coverage driver: a leg that gains
+            # less than STUCK_TRAVEL_M over STUCK_WINDOW_S is canceled, not
+            # waited out. Waiting is what made legs expensive — nav2 cycles
+            # spin/backup recoveries in place, every pass smears the slam
+            # submaps, and the caller blacklists the goal and moves on to
+            # the next frontier either way. Sweep legs turn in place with
+            # 15 s timeouts, under the window, so they cannot trip this.
+            anchor: Optional[Tuple[float, float]] = None
+            anchor_t = 0.0
             deadline = time.time() + timeout_s
             while time.time() < deadline:
                 if cancel_evt.cancel_requested:
@@ -1179,6 +1202,21 @@ class ExploreController:
                     terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
                     return False, ("goal now inside an obstacle in the costmap "
                                    f"(Nav2 terminal: {terminal})")
+                with self._lock:
+                    pose = self._latest_pose_xyyaw
+                if pose is not None:
+                    xy = (pose[0], pose[1])
+                    if anchor is None:
+                        anchor, anchor_t = xy, time.time()
+                    elif math.hypot(xy[0] - anchor[0],
+                                    xy[1] - anchor[1]) > self.STUCK_TRAVEL_M:
+                        anchor, anchor_t = xy, time.time()
+                    elif time.time() - anchor_t > self.STUCK_WINDOW_S:
+                        terminal = self._cancel_nav_run_and_wait(
+                            run_id, cancel_evt)
+                        return False, (f"goal stuck ({self.STUCK_TRAVEL_M} m "
+                                       f"in {self.STUCK_WINDOW_S:.0f} s; "
+                                       f"Nav2 terminal: {terminal})")
                 state = self._nav_terminal_state(run_id)
                 if state:
                     self._mark_nav_run_terminal(cancel_evt)

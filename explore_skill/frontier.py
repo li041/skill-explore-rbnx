@@ -42,6 +42,25 @@ _MAX_EXTRA_STANDOFF_STEPS = 8
 # half a table depth past them.
 DEFAULT_PREFERRED_CLEARANCE_M = 0.8
 
+# Where a neighbourhood goal may go around a frontier cluster: the search
+# runs this far out from the cluster's cells, wider only when the first
+# level found nothing. From the hand coverage driver that explored this lab
+# by hand (12-13 run), whose goals chosen this way did not fail.
+NEIGHBOURHOOD_RADII_M = (0.6, 1.2)
+# Room a neighbourhood goal keeps from anything not free — occupied and
+# unknown alike, where is_target_safe and clearance_at charge for occupied
+# only. nav2 runs with track_unknown_space, so unknown is lethal to its
+# planner too: a goal set beside it sits in the inflation halo DWB rejects
+# goals from ("No valid trajectories"). 0.40 m is nav2's chassis radius
+# 0.30 plus margin.
+MIN_GOAL_CLEARANCE_M = 0.40
+# The goal must also be this far from the robot (v3's MIN_GOAL_DIST_M).
+# The roomy-cell tie-break prefers cells near the robot, and a goal the
+# robot already stands beside is no progress — worse, the 20 s stuck
+# watch would cancel the leg once it became clear the robot could not
+# travel 0.15 m to reach a goal 0.11 m away.
+MIN_GOAL_DISTANCE_M = 0.6
+
 
 @dataclass
 class GridView:
@@ -115,6 +134,18 @@ def fill_traversed(gv: GridView, cells) -> GridView:
 def _yaw(q) -> float:
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                       1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def _dilate(mask: np.ndarray, r: int) -> np.ndarray:
+    out = mask.copy()
+    h, w = mask.shape
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dx * dx + dy * dy > r * r or (dx == 0 and dy == 0):
+                continue
+            out[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)] |= \
+                mask[max(0, -dy):h + min(0, -dy), max(0, -dx):w + min(0, -dx)]
+    return out
 
 
 def overlay_lethal(gv: GridView, costmap,
@@ -352,6 +383,90 @@ def approach_point(gv: GridView,
     return best
 
 
+def _room_cells(free: np.ndarray, cap: int) -> np.ndarray:
+    """Distance in cells from each free cell to the nearest cell that is
+    not free, counted in dilation rings — a diagonal neighbour counts as
+    1, so the figure is the conservative side of the Euclidean distance —
+    and capped at `cap`. Not-free cells are 0."""
+    room = np.full(free.shape, float(cap))
+    grown = ~free
+    room[grown] = 0.0
+    for ring in range(1, cap + 1):
+        nxt = _dilate(grown, 1)
+        fresh = nxt & ~grown
+        if not fresh.any():
+            break
+        room[fresh] = float(ring)
+        grown = nxt
+    return room
+
+
+def clearance_goal(gv: GridView, cluster: FrontierCluster,
+                   robot_xy: Tuple[float, float], *,
+                   min_clearance_m: float = MIN_GOAL_CLEARANCE_M,
+                   min_goal_distance_m: float = MIN_GOAL_DISTANCE_M,
+                   radii_m: Sequence[float] = NEIGHBOURHOOD_RADII_M,
+                   preferred_clearance_m: float = DEFAULT_PREFERRED_CLEARANCE_M,
+                   keepout: Optional[List[Tuple[float, float, float]]] = None,
+                   ) -> Optional[Tuple[float, float]]:
+    """The free cell near `cluster` with the most room around it, or None.
+
+    The goal for a frontier cluster is searched in its neighbourhood,
+    first `radii_m[0]` around the cluster's cells, then each further
+    radius only if that found nothing. Every candidate is a free cell
+    at least `min_goal_distance_m` from the robot whose distance to the
+    nearest not-free cell — occupied or unknown — clears
+    `min_clearance_m`; among those the roomiest wins, ties going to the
+    cell nearer the robot.
+
+    Ported from the hand coverage driver's goal search. approach_point
+    only walks the line back to the robot and its clearance charges for
+    occupied cells alone, so a goal a chassis short of the frontier sits
+    beside unknown space — and with nav2 planning over unknown as over a
+    wall, the goal lands in the inflation halo, DWB answers "No valid
+    trajectories", and the spin/backup recoveries that follow are what
+    smear the slam submaps. Charging for unknown too keeps the goal on
+    ground the robot has actually seen.
+
+    None means no cell in either radius clears the gate; the caller
+    falls back to approach_point, which wants less."""
+    res = gv.resolution
+    cells = cluster.cell_indices
+    cap = int(math.ceil(max(preferred_clearance_m, min_clearance_m) / res))
+    for radius_m in radii_m:
+        r = max(1, int(round(radius_m / res)))
+        x0 = max(0, int(cells[:, 0].min()) - r)
+        x1 = min(gv.width - 1, int(cells[:, 0].max()) + r)
+        y0 = max(0, int(cells[:, 1].min()) - r)
+        y1 = min(gv.height - 1, int(cells[:, 1].max()) + r)
+        if x1 < x0 or y1 < y0:
+            continue
+        # The room search runs cap cells past the window, so a window
+        # cell's distance is not cut off at the window edge.
+        bx0, bx1 = max(0, x0 - cap), min(gv.width - 1, x1 + cap)
+        by0, by1 = max(0, y0 - cap), min(gv.height - 1, y1 + cap)
+        sub = gv.data[by0:by1 + 1, bx0:bx1 + 1]
+        free = sub == 0
+        room = _room_cells(free, cap) * res
+        yy, xx = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+        room_w = room[yy - by0, xx - bx0]
+        wx = gv.origin_x + (xx + 0.5) * res
+        wy = gv.origin_y + (yy + 0.5) * res
+        ok = free[yy - by0, xx - bx0] & (room_w >= min_clearance_m) \
+            & (np.hypot(wx - robot_xy[0],
+                        wy - robot_xy[1]) >= min_goal_distance_m)
+        for kx, ky, kr in keepout or ():
+            ok &= ~((wx - kx) ** 2 + (wy - ky) ** 2 <= kr * kr)
+        if not ok.any():
+            continue
+        # v3's score: room first, then nearer the robot on a tie.
+        score = room_w - 0.02 * np.hypot(wx - robot_xy[0], wy - robot_xy[1])
+        score[~ok] = -np.inf
+        cy, cx = np.unravel_index(int(np.argmax(score)), score.shape)
+        return (float(wx[cy, cx]), float(wy[cy, cx]))
+    return None
+
+
 def standoff_point(robot_xy: Tuple[float, float],
                     target_xy: Tuple[float, float],
                     standoff_m: float) -> Tuple[float, float]:
@@ -412,7 +527,8 @@ def score_clusters(clusters: List[FrontierCluster], gv: GridView,
                     standoff_m: float = DEFAULT_STANDOFF_M,
                     keepout: Optional[List[Tuple[float, float, float]]] = None,
                     blocked_xy: Optional[Sequence[Tuple[float, float]]] = None,
-                    blocked_radius_m: float = 1.0
+                    blocked_radius_m: float = 1.0,
+                    neighborhood_m: Optional[Sequence[float]] = NEIGHBOURHOOD_RADII_M
                     ) -> List[Tuple[float, FrontierCluster]]:
     """Score frontiers and rank descending. Score formula:
 
@@ -430,6 +546,9 @@ def score_clusters(clusters: List[FrontierCluster], gv: GridView,
         driven to: the centroid is on the free/unknown boundary by
         construction, and stopping there is how the robot ends up with
         its nose in whatever the boundary was hiding.
+      - the goal is first searched for in the cluster's neighbourhood as
+        the free cell with the most room (clearance_goal, which charges
+        for unknown space too); the line-walk below is the fallback.
       - standoff point inside lethal halo → dropped (is_target_safe()).
       - standoff point inside a keep-out circle → dropped. Those name
         obstacles the grid does not contain, a table under a
@@ -456,13 +575,19 @@ def score_clusters(clusters: List[FrontierCluster], gv: GridView,
         if blocked_xy and any((wx - bx) ** 2 + (wy - by) ** 2 <= blocked_r2
                               for bx, by in blocked_xy):
             continue                             # nav already failed here
-        # Checked where the robot will stand, not where the frontier is,
-        # and along the whole line rather than at one point on it.
-        approach = approach_point(gv, robot_xy, (wx, wy),
-                                   standoff_m=standoff_m,
-                                   clearance_m=clearance_m,
-                                   preferred_clearance_m=preferred_clearance_m,
-                                   keepout=keepout)
+        # Roomiest cell in the cluster's neighbourhood first; the line-walk
+        # back to the robot takes over when nothing there clears the gate.
+        approach = (clearance_goal(gv, c_world, robot_xy,
+                                   radii_m=neighborhood_m, keepout=keepout)
+                    if neighborhood_m else None)
+        if approach is None:
+            # Checked where the robot will stand, not where the frontier is,
+            # and along the whole line rather than at one point on it.
+            approach = approach_point(gv, robot_xy, (wx, wy),
+                                       standoff_m=standoff_m,
+                                       clearance_m=clearance_m,
+                                       preferred_clearance_m=preferred_clearance_m,
+                                       keepout=keepout)
         if approach is None:
             continue                 # nowhere on the line fits — skip
         c_world.goal_xy = approach
@@ -499,7 +624,8 @@ def pick_target(gv: GridView, robot_xy: Tuple[float, float], *,
                  standoff_m: float = DEFAULT_STANDOFF_M,
                  keepout: Optional[List[Tuple[float, float, float]]] = None,
                  blocked_xy: Optional[Sequence[Tuple[float, float]]] = None,
-                 blocked_radius_m: float = 1.0
+                 blocked_radius_m: float = 1.0,
+                 neighborhood_m: Optional[Sequence[float]] = NEIGHBOURHOOD_RADII_M
                  ) -> Optional[FrontierCluster]:
     """End-to-end convenience. Returns None if no SAFE frontier in
     range — caller may declare done."""
@@ -517,7 +643,8 @@ def pick_target(gv: GridView, robot_xy: Tuple[float, float], *,
                              standoff_m=standoff_m,
                              keepout=keepout,
                              blocked_xy=blocked_xy,
-                             blocked_radius_m=blocked_radius_m)
+                             blocked_radius_m=blocked_radius_m,
+                             neighborhood_m=neighborhood_m)
     return scored[0][1] if scored else None
 
 
