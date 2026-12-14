@@ -2,6 +2,7 @@ import asyncio
 import math
 import time
 import unittest
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,6 +21,25 @@ def _map_msg(pockets=((20, 60), (70, 60))):
     info = SimpleNamespace(width=100, height=100, resolution=0.1,
                            origin=origin)
     return SimpleNamespace(info=info, data=data.tobytes())
+
+
+# World centres of the two default pockets (data[60:70, 20:30] and
+# data[60:70, 70:80]: x = column * 0.1, y = row * 0.1), for identifying
+# which cluster a goal belongs to.
+_POCKET_CENTERS = ((6.5, 2.5), (6.5, 7.5))
+
+
+def _cluster_of(point) -> int:
+    """Which pocket's cluster the goal point belongs to."""
+    x, y = point[0], point[1]
+    return min(range(len(_POCKET_CENTERS)),
+               key=lambda i: (_POCKET_CENTERS[i][0] - x) ** 2
+               + (_POCKET_CENTERS[i][1] - y) ** 2)
+
+
+def _near(a, b) -> float:
+    """Euclidean distance between two (x, y) points."""
+    return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
 class ExploreControlFlowTest(unittest.TestCase):
@@ -44,6 +64,10 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.controller._mcp_call_sync = self._speed_rpc
         self.controller._latest_pose_xyyaw = (1.0, 2.0, 0.0)
         self.controller._latest_map = object()
+        # Saturation no longer ends a task that has tried every frontier,
+        # so a loop-driven test with a mock map that never grows runs until
+        # this window closes it (real time, hence small).
+        self.controller.NO_PROGRESS_TIMEOUT_S = 1.0
 
     def _speed_rpc(self, tool, args, **_):
         if tool == "get_speed_limit":
@@ -228,11 +252,16 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertEqual(len(goals), 2)
         (ax, ay, _), (bx, by, _) = goals
         self.assertGreater(((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5, 1.0)
-        # Both frontiers failed: end now, without turning in place.
-        self.assertEqual(handle.state, "error")
-        self.assertIn("all tried: 2 unreachable", handle.detail)
+        # Both frontiers failed: nothing reachable is left, so the task
+        # saturates without turning in place.
+        self.assertEqual(handle.state, "done")
+        self.assertIn("no reachable frontier left", handle.detail)
+        self.assertIn("2 failed goals", handle.detail)
 
     def test_a_run_that_reached_frontiers_is_done_despite_one_failure(self) -> None:
+        """The failed frontier is never retried, and the reached one keeps
+        being re-approached (saturation rescans) until the map stops
+        growing."""
         goals = []
 
         def nav(x, y, *, yaw, timeout_s, cancel_evt):
@@ -243,10 +272,15 @@ class ExploreControlFlowTest(unittest.TestCase):
 
         handle = self._run_with_nav(nav)
 
-        self.assertEqual(len(goals), 3)       # fail, visit, close look
+        # fail, visit, close look, then at least one saturation re-drive
+        self.assertGreaterEqual(len(goals), 4)
+        # The rescan re-drives the reached cluster, not the failed one.
+        self.assertLess(_near(goals[3], goals[1]), 1.0)
+        self.assertGreater(_near(goals[3], goals[0]), 1.0)
+        self.assertEqual(len(handle.failed_targets), 1)
         self.assertEqual(handle.state, "done")
-        self.assertIn("1 unreachable, 1 still there after a visit",
-                      handle.detail)
+        self.assertIn("not grown", handle.detail)
+        self.assertGreaterEqual(handle.rescans, 1)
 
     def test_nav_failures_do_not_end_the_task(self) -> None:
         """Every leg failing is not a reason to give up: each failure only
@@ -264,6 +298,9 @@ class ExploreControlFlowTest(unittest.TestCase):
                 legs.append((x, y))
             return False, "nav terminal: FAILED"
 
+        # Deadline first: the 2 s ceiling must end the task, not the
+        # setUp's 1 s no-growth window.
+        self.controller.NO_PROGRESS_TIMEOUT_S = 5.0
         handle = self._run_with_nav(nav, timeout_s=2.0)
 
         # Well past the old breaker's 5, and the deadline ended the task,
@@ -303,9 +340,52 @@ class ExploreControlFlowTest(unittest.TestCase):
         self.assertIn("stuck", detail)
         self.assertIn(("cancel", {"run_id": "run-9"}), calls)
 
+    def _view_for_sweep(self):
+        """A view with frontiers no goal can satisfy: keep-out circles
+        cover both pockets, so every candidate is rejected and the only
+        moves left are sweeps."""
+        self.controller._keepout_circles = lambda: [
+            (6.5, 2.5, 50.0), (6.5, 7.5, 50.0)]
+        self.controller._latest_map = _map_msg()
+        self.controller._latest_pose_xyyaw = (5.0, 5.0, 0.0)
+        handle = self._handle()
+        self.controller._task = handle
+        return handle, self.controller._observe(handle)
+
+    def test_sweep_interval_throttles_the_in_place_scan(self) -> None:
+        """With sweep_min_interval_s set, a sweep inside the window waits
+        instead of turning; past the window it sweeps again."""
+        handle, view = self._view_for_sweep()
+        handle.empty_sweeps = 1
+        self.controller.sweep_min_interval_s = 3600.0
+
+        handle.last_sweep_t = time.time()
+        step = self.controller._next_step(handle, view)
+        self.assertTrue(step.wait)
+        self.assertFalse(step.sweep)
+        self.assertEqual(handle.empty_sweeps, 1)   # a wait is not a sweep
+
+        handle.last_sweep_t = time.time() - 3601.0
+        step = self.controller._next_step(handle, view)
+        self.assertTrue(step.sweep)
+
+    def test_running_out_of_sweeps_ends_the_task_done(self) -> None:
+        """Two full in-place scans and still no goal the clearance gate
+        accepts is saturation (nothing reachable), not an error."""
+        handle, view = self._view_for_sweep()
+        handle.empty_sweeps = self.controller.MAX_EMPTY_SWEEPS
+
+        step = self.controller._next_step(handle, view)
+
+        self.assertIsNotNone(step.end)
+        self.assertEqual(step.end[0], "done")
+        self.assertIn("no reachable frontier", step.end[1])
+
     def test_a_frontier_still_there_after_a_visit_is_not_revisited(self) -> None:
         """Navigation succeeds but the map never changes (glass, or open
-        space past the lidar's range)."""
+        space past the lidar's range). Within one pass each cluster is
+        visited once and close-looked once, not hammered; only once every
+        frontier has been tried does saturation re-approach them."""
         goals = []
 
         def nav(x, y, *, yaw, timeout_s, cancel_evt):
@@ -314,10 +394,14 @@ class ExploreControlFlowTest(unittest.TestCase):
 
         handle = self._run_with_nav(nav)
 
-        # Each frontier once, then once more from as close as the robot fits.
-        self.assertEqual(len(goals), 4)
+        # Each frontier once, then once more from as close as the robot
+        # fits — and not a third time until the rescan.
+        self.assertEqual(sorted(Counter(_cluster_of(g) for g in goals[:4])
+                                .values()), [2, 2])
+        self.assertGreater(len(goals), 4)     # the rescan drives again
         self.assertEqual(handle.state, "done")
-        self.assertIn("2 still there after a visit", handle.detail)
+        self.assertIn("not grown", handle.detail)
+        self.assertGreaterEqual(handle.rescans, 1)
 
     def test_a_map_without_frontiers_is_done_without_moving(self) -> None:
         goals = []

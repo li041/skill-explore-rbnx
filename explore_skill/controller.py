@@ -66,14 +66,23 @@ class TaskHandle:
     area_at_last_progress_m2: float = 0.0
     cancel_requested: bool = False
     legs_completed: int = 0           # successful nav legs in this task
-    # Frontiers navigation could not reach, and frontiers reached; both are
-    # skipped afterwards (one still there after a visit cannot be cleared
-    # from that goal: glass, beyond lidar range).
+    # Frontiers navigation could not reach are skipped for good (unreachable
+    # is unreachable); frontiers reached are only skipped until every
+    # frontier has been tried once — saturation then re-approaches them,
+    # because a cluster still there after a visit can clear on a second
+    # approach as the map grows around it.
     failed_targets: list = field(default_factory=list)
     reached_targets: list = field(default_factory=list)
     close_visits: list = field(default_factory=list)   # second, close looks
     consecutive_nav_failures: int = 0
     empty_sweeps: int = 0             # sweeps in a row that found no target
+    # How many times the reached blacklist has been re-armed after every
+    # frontier had been tried once (the saturation rescans).
+    rescans: int = 0
+    # When the last sweep leg started, as a time.time() stamp; the sweep
+    # interval is measured from it. Initialized to the task start so a
+    # large interval also suppresses the first sweep.
+    last_sweep_t: float = 0.0
     thread: Optional[threading.Thread] = None
 
 
@@ -166,7 +175,8 @@ class ExploreController:
                  strategy: Optional[str] = None,
                  robot_radius_m: Optional[float] = None,
                  mrtsp: Optional[dict] = None,
-                 costmap_topic: Optional[str] = None):
+                 costmap_topic: Optional[str] = None,
+                 sweep_min_interval_s: float = 0.0):
         from .frontier import ROBOT_RADIUS_M
         from .strategies import DEFAULT_STRATEGY, validate
         self.map_topic = map_topic
@@ -175,6 +185,13 @@ class ExploreController:
         self.robot_radius_m = robot_radius_m or ROBOT_RADIUS_M
         # mrtsp's parameters (strategies.MRTSP_DEFAULTS).
         self.mrtsp = dict(mrtsp or {})
+        # Minimum time between in-place sweep legs. 0.0 keeps the built-in
+        # behavior: sweep whenever no safe goal exists (up to
+        # MAX_EMPTY_SWEEPS in a row). Above zero, a sweep inside the window
+        # is replaced by a wait — the map may grow on its own and produce a
+        # goal, and the next round re-checks. Measured from the task start,
+        # so a huge value means no sweeps at all.
+        self.sweep_min_interval_s = float(sweep_min_interval_s)
         # Navigation's global costmap (robonix/service/navigation/costmap),
         # whose lethal cells goals keep away from (frontier.overlay_lethal).
         # None: the map alone.
@@ -404,11 +421,16 @@ class ExploreController:
             # Reset visited history for the new task so we don't carry
             # over stale cells from a prior incomplete run.
             self._visited_xy = set()
+            now = time.time()
             handle = TaskHandle(
                 task_id="exp-" + uuid.uuid4().hex[:8],
-                started_at=time.time(),
+                started_at=now,
                 timeout_s=float(timeout_s),
                 max_speed_m_s=float(max_speed_m_s),
+                # Sweeps are throttled from the task start, not from the
+                # epoch: a large sweep_min_interval_s suppresses the first
+                # sweep too (the "no sweeps at all" configuration).
+                last_sweep_t=now,
                 detail=f"started (area_hint={area_hint!r})",
             )
             self._task = handle
@@ -755,6 +777,7 @@ class ExploreController:
                 time.sleep(0.5)
             elif step.sweep:
                 handle.empty_sweeps += 1
+                handle.last_sweep_t = time.time()
                 self._sweep_360(handle, deadline=deadline)
             else:
                 handle.empty_sweeps = 0
@@ -820,19 +843,26 @@ class ExploreController:
 
         Goals are asked for from the strictest to the most lenient: a near
         frontier not tried yet, any such frontier, then a close look at one
-        still there after a visit. With none left, a run that has tried
-        every frontier ends. Otherwise mrtsp relaxes the room a goal needs
-        and falls back to a greedy goal before it ends, and greedy turns in
-        place to see more before it gives up."""
+        still there after a visit. Once every frontier has been tried, the
+        reached blacklist is re-armed and those clusters are approached
+        again: the run ends on saturation, not on "all tried" — no
+        reachable frontier left, a map that has stopped growing, the
+        deadline, or a cancel. Otherwise mrtsp relaxes the room a goal
+        needs and falls back to a greedy goal before it ends, and greedy
+        turns in place to see more before it gives up."""
         if view.frontiers == 0:
             return _Step(end=("done",
                               f"no frontiers left (area={view.area_m2:.1f}m²)"))
         if time.time() - handle.last_progress_t > self.NO_PROGRESS_TIMEOUT_S:
-            return _Step(end=("error",
+            # A map that stops growing with frontiers left is the area
+            # plateau of saturation (degraded-region frontiers that never
+            # clear), not a malfunction: a normal end.
+            return _Step(end=("done",
                               f"map has not grown for "
                               f"{self.NO_PROGRESS_TIMEOUT_S:.0f}s with "
                               f"{view.frontiers} clusters left "
-                              f"(area={view.area_m2:.1f}m²)"))
+                              f"(area={view.area_m2:.1f}m², "
+                              f"{handle.rescans} rescans)"))
         if view.pose is None:
             log.info("[%s] no map→base_link tf yet, waiting...", handle.task_id)
             return _Step(wait=True)
@@ -868,12 +898,34 @@ class ExploreController:
             if target is not None:
                 return _Step(target=target, close=True)
         if tried and goal(blocked_xy=None) is not None:
-            # Every frontier left has been tried: done if any was reached.
-            return _Step(end=("done" if handle.reached_targets else "error",
-                              f"{view.frontiers} clusters left, all tried: "
-                              f"{len(handle.failed_targets)} unreachable, "
-                              f"{len(set(handle.reached_targets))} still there "
-                              f"after a visit"))
+            # Every frontier left has been tried once, and at least one is
+            # still on the map. That alone is not saturation: a cluster
+            # still there after a visit can clear on a second approach as
+            # the map grows around it, so the reached blacklist is re-armed
+            # and those clusters are driven to again. Frontiers navigation
+            # could not reach stay blacklisted; when nothing but those is
+            # left, no reachable frontier remains and the task has
+            # saturated. The other ends — no frontiers, no map growth,
+            # deadline, cancel — are checked above.
+            if handle.reached_targets:
+                handle.rescans += 1
+                log.info("[%s] all %d clusters tried once, %d still there "
+                         "— rescan %d: re-arming reached targets, %d "
+                         "unreachable stay blacklisted", handle.task_id,
+                         len(tried), len(set(handle.reached_targets)),
+                         handle.rescans, len(handle.failed_targets))
+                handle.reached_targets = []
+                target = goal(blocked_xy=handle.failed_targets)
+                if target is not None:
+                    return _Step(target=target)
+            else:
+                return _Step(end=("done",
+                                  f"no reachable frontier left: "
+                                  f"{view.frontiers} clusters, all within "
+                                  f"{self.FAILED_TARGET_RADIUS_M:.1f}m of one "
+                                  f"of {len(handle.failed_targets)} failed "
+                                  f"goals (area={view.area_m2:.1f}m², "
+                                  f"{handle.rescans} rescans)"))
         if self.strategy != "frontier_greedy":
             # Ask with the chassis' clearance only, then for a greedy goal 1 m
             # short of the frontier: nav2 may get through a doorway the path
@@ -888,13 +940,26 @@ class ExploreController:
                               f"{view.frontiers} clusters left, none reachable "
                               f"(area={view.area_m2:.1f}m²)"))
         if handle.empty_sweeps >= self.MAX_EMPTY_SWEEPS:
-            return _Step(end=("error",
+            # Two full in-place scans and still no goal the clearance gate
+            # accepts: nothing reachable from here — saturation, not an
+            # error.
+            return _Step(end=("done",
                               f"no reachable frontier after "
                               f"{handle.empty_sweeps} sweeps ({view.frontiers} "
                               f"raw clusters, {len(handle.failed_targets)} "
-                              f"failed targets)"))
+                              f"failed targets, area={view.area_m2:.1f}m²)"))
         # Frontiers but no safe goal yet: turning in place shows the lidar
-        # more free space around the robot, where a goal can then go.
+        # more free space around the robot, where a goal can then go. With
+        # sweep_min_interval_s set, a sweep inside the window waits instead:
+        # the map may grow on its own in the meantime, and the next round
+        # re-checks for a goal before sweeping again.
+        if (self.sweep_min_interval_s
+                and time.time() - handle.last_sweep_t
+                < self.sweep_min_interval_s):
+            handle.detail = (f"no safe frontier; sweep throttled "
+                             f"(interval {self.sweep_min_interval_s:.0f}s)")
+            log.info("[%s] %s", handle.task_id, handle.detail)
+            return _Step(wait=True)
         handle.detail = (f"no safe frontier; spinning to expand FOV "
                          f"({view.frontiers} raw clusters detected)")
         log.info("[%s] %s", handle.task_id, handle.detail)

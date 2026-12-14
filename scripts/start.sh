@@ -112,6 +112,7 @@ exec docker run --rm \
     -e RBNX_CONFIG_FILE="${RBNX_CONFIG_FILE:-}" \
     -e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" \
     -e RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_zenoh_cpp}" \
+    -e EXPLORE_SWEEP_MIN_INTERVAL_S="${EXPLORE_SWEEP_MIN_INTERVAL_S:-}" \
     "${ZENOH_ARGS[@]}" \
     -v "$(pwd)":/explore \
     -v "$PKG/rbnx-build/codegen/explore_proto_gen:/explore/rbnx-build/codegen/proto_gen:ro" \

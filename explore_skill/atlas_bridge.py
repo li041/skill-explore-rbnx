@@ -9,6 +9,7 @@ classes via explore.mcp's introspection — no hand-written schemas.
 from __future__ import annotations
 
 import logging
+import os
 import time
 
 from robonix_api import ATLAS, Skill, Ok, Err, Deferred
@@ -258,6 +259,19 @@ def activate():
         return Ok()
     inputs = resolve_inputs()
     optional = resolve_optional_inputs()
+    # Sweep throttle, in seconds, from the container environment
+    # (EXPLORE_SWEEP_MIN_INTERVAL_S; scripts/start.sh passes it through).
+    # Empty/unset keeps the built-in sweep behavior; a huge value means no
+    # sweeps at all. Not a config key: it is a deployment knob for
+    # measuring sweep cost, not a strategy parameter.
+    try:
+        sweep_min_interval_s = float(
+            os.environ.get("EXPLORE_SWEEP_MIN_INTERVAL_S") or 0.0)
+    except ValueError:
+        log.warning("EXPLORE_SWEEP_MIN_INTERVAL_S=%r is not a number; "
+                    "sweep throttle disabled",
+                    os.environ.get("EXPLORE_SWEEP_MIN_INTERVAL_S"))
+        sweep_min_interval_s = 0.0
     log.info("dependencies resolved: %s (optional: %s)",
              list(inputs.keys()), list(optional.keys()) or "none")
     try:
@@ -274,6 +288,7 @@ def activate():
             costmap_topic=optional.get("costmap"),
             robot_radius_m=robot_radius_from_soma(
                 optional.get("soma_footprint")),
+            sweep_min_interval_s=sweep_min_interval_s,
         )
         ctrl.start_runtime()
     except Exception:
